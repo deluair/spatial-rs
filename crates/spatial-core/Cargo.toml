@@ -6,4 +6,8 @@ license.workspace = true
 authors.workspace = true
 description = "Core pure-Rust spatial econometrics library (CSR weights, Moran's I, Geary's C, LISA, Getis-Ord Gi*, SAR/SEM/SDM MLE, LeSage-Pace impacts)"
 
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
+
 [dependencies]
