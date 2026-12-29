@@ -230,6 +230,75 @@ fn run_spatial(
 
 ---
 
+## Foreign Language Wrappers (Python, R & Stata)
+
+Call the compiled pure-Rust `spatial` binary (`spatial-cli`) directly from Python, R, or Stata with zero extra Rust crates, zero FFI/PyO3 builds, and automatic full-precision temporary CSV/JSON marshaling. Build once with `cargo build --release` (all three wrappers auto-discover `target/release/spatial`, `CARGO_TARGET_DIR`, `SPATIAL_BIN`, or `PATH`).
+
+### Python (`wrappers/python/spatial_py.py`)
+
+Requires only the Python standard library + `numpy` (duck-types `pandas` DataFrames and `scipy.sparse` matrices without importing them). Returns typed dataclasses backed by `np.ndarray` vectors (`betas`, `thetas`, `params`, `std_errors`, `impacts_sdm.direct`/`indirect`/`total`).
+
+```python
+import numpy as np
+from wrappers.python import spatial_py as sp
+
+res = sp.estimate(
+    y, X, coords=coords, x_names=["income", "density"],
+    k=6, metric="haversine", model="all", permutations=999, impacts_draws=1000,
+)
+print(res.summary())
+rho, betas, direct = res.sdm.spatial_param, res.sdm.betas, res.impacts_sdm.direct
+```
+
+Runnable doctest and synthetic SDM example:
+
+```bash
+python3 wrappers/python/spatial_py.py --doctest
+python3 wrappers/python/spatial_py.py
+```
+
+Also provides `fit_sar`, `fit_sem`, `fit_sdm`, `estimate_csv`, `autocorr`, `impacts`, `weights`, `demo`, and `info`.
+
+### R (`wrappers/r/spatial.R`)
+
+Marshals data via `data.table::fwrite` (falling back to `utils::write.csv` if absent) and parses JSON with `jsonlite` or a built-in base-R parser (zero CRAN dependencies required). Returns an S3 `"spatial_fit"` object with tidy `data.frame` tables (`$coefficients`, `$model_summary`, `$impacts`, `$anselin_lm`, `$nested_tests`) plus `print()`, `summary()`, and `coef()` methods.
+
+```r
+source("wrappers/r/spatial.R")
+
+fit <- spatial_estimate(
+  df, y ~ income + density,
+  coords = c("lat", "lon"), k = 6, metric = "haversine",
+  model = "all", permutations = 999, impacts_draws = 1000
+)
+print(fit)
+fit$coefficients
+fit$impacts
+```
+
+Run the standalone self-test directly with `Rscript wrappers/r/spatial.R`. Also provides `spatial_sar`, `spatial_sem`, `spatial_sdm`, `spatial_autocorr`, `spatial_impacts`, and `spatial_info`.
+
+### Stata (`wrappers/stata/spatial.ado`)
+
+Native `eclass` command (Stata 16+, zero SSC dependencies) that exports active `if`/`in` observations via full-precision temporary CSV, invokes `spatial` through `shell`, parses JSON in native Mata, and posts results directly into `e()` (`e(b)`, `e(V)`, `e(table)`, `e(impacts)`, `e(lm)`, `e(rho)`/`e(lambda)`, `e(ll)`, `e(aic)`, `e(bic)`, `e(moran_i)`, `e(geary_c)`, LM and nested LR/Wald scalars) and `r()`.
+
+```stata
+adopath ++ "wrappers/stata"
+
+* Fit SAR, SEM, and SDM (posts SDM to e() plus comparison scalars for SAR/SEM)
+spatial y income density, coords(lat lon) k(6) metric(haversine) model(all)
+
+* Inspect posted results
+ereturn list
+return list
+matrix list e(impacts)
+
+* Global & local spatial autocorrelation (Moran's I, Geary's C, LISA, Gi*)
+spatial y, coords(lat lon) k(6) metric(haversine) model(autocorr) permutations(9999)
+```
+
+---
+
 ## Numerical Parity & Verification
 
 Parity targets are **$\le 10^{-10}$** absolute error for autocorrelation statistics (Moran's *I*, Geary's *C*, analytical moments, LISA, $G_i^*$, Cliff–Ord invariants) and **$\le 10^{-7}$** absolute error for spatial MLE estimates ($\hat{\rho}$, $\hat{\lambda}$, $\hat{\beta}$, $\hat{\theta}$, $\hat{\sigma}^2_{\text{ML}}$, $\ell$, SEs, LM diagnostics, nested tests, and exact point impacts).
@@ -304,6 +373,7 @@ spatial-rs/
 │   └── spatial-cli/            # Zero-dependency CLI binary (`spatial`, depends only on spatial-core)
 ├── benchmarks/                 # Python/R/Stata oracle scripts, parity checker, results.json (data/*.csv gitignored)
 ├── docs/                       # MATH_SPEC.md, AUDIT_REPORT.md, DATA_PROVENANCE.md
+├── wrappers/                   # Zero-dependency Python (`spatial_py.py`), R (`spatial.R`), and Stata (`spatial.ado`) wrappers
 └── scripts/verify.sh           # 100% local CI gate (no .github/workflows/)
 ```
 
