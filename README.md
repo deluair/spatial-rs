@@ -8,80 +8,72 @@
 
 Spatial econometrics hits two distinct computational bottlenecks in standard scripted workflows:
 
-1. **Exact Jacobian evaluation on asymmetric graphs.** Constructing $\ln\det(I_n - \rho W)$ across $k$-nearest-neighbor weights cannot rely on symmetric eigenvalue shortcuts because $k$-NN matrices are generally asymmetric ($W \neq W^\top$). `spatial-core` implements Gilbert–Peierls (1988) left-looking Sparse LU with partial pivoting and fill-reducing ordering (RCM / Minimum Degree), paired with Pace & Barry (1997) parallel cubic-spline interpolation and exact-LU Brent polishing down to $10^{-11}$.
-2. **Permutation & simulation throughput.** Running $9{,}999$ global and local permutations (Moran's *I*, Geary's *C*, LISA, Getis-Ord $G_i^*$) plus $1{,}000$ LeSage–Pace (2009) Monte Carlo impact draws is dominated by tight sparse loops and random sampling. Using `std::thread::scope` and deterministic per-item PRNG seeding (`SplitMix64` + `Xoshiro256PlusPlus`), `spatial-rs` parallelizes these workloads with bit-for-bit identical output regardless of thread count.
+1. **Exact Jacobian evaluation on asymmetric graphs.** Constructing $\ln\det(I_n - \rho W)$ across $k$-nearest-neighbor weights cannot rely on symmetric eigenvalue shortcuts because $k$-NN matrices are generally asymmetric ($W \neq W^\top$). `spatial-core` implements Gilbert–Peierls (1988) left-looking Sparse LU with partial pivoting and fill-reducing ordering (RCM / Minimum Degree), paired with Pace & Barry (1997) parallel cubic-spline interpolation with boundary-pole subtraction, exact-LU Brent polishing ($\tau_{\text{abs}} = \tau_{\text{rel}} = 10^{-11}$), and analytical score polish.
+2. **Permutation & simulation throughput.** Running $9{,}999$ global and local permutations (Moran's *I*, Geary's *C*, LISA, Getis-Ord $G_i^*$) plus $1{,}000$ LeSage–Pace (2009) Monte Carlo impact draws is dominated by tight sparse loops and random sampling. Using `std::thread::scope` and deterministic per-item PRNG seeding (`SplitMix64` + `Xoshiro256PlusPlus`), `spatial-rs` parallelizes these workloads with bit-for-bit identical output across hosts and thread counts (`0.000e+00` max diff across `ms5` 18-thread and `m5`/`mm4`/`m4` 10-thread runs).
 
-Zero-dependency design guarantees:
+Zero-dependency guarantees:
 
 - `crates/spatial-core/Cargo.toml` has an **empty `[dependencies]` table** (`std` only).
 - `crates/spatial-cli/Cargo.toml` depends solely on `spatial-core` (no `clap`, `serde`, or `rand` crates).
 - `#![forbid(unsafe_code)]` is active in both crates, with **zero `unwrap()` / `expect()` / `panic!()`** calls in library or CLI source files.
-- No BLAS, LAPACK, SuperLU, PySAL, R, or C-toolchain ABI drift across machines or replication archives.
+- Zero BLAS, LAPACK, SuperLU, PySAL, or R ABI drift across machines or replication archives.
 
 ---
 
 ## Live Measured Benchmarks
 
-All figures in Tables 1 and 2 come exclusively from `benchmarks/results.json`, recorded at **`2026-12-29T10:10:02Z`**.
+All figures in Tables 1 and 2 come exclusively from `benchmarks/results.json`, recorded at **`2026-12-29T10:48:45Z`**.
 
-**Workload (`benchmarks/data/scale.csv`):** $n = 3{,}108$ spatial units (matching the 3,108 contiguous U.S. counties), $k = 6$ tie-free Haversine nearest neighbors ($\mathrm{nnz} = 18{,}648$, row-standardized), $p = 6$ covariates plus intercept ($k_X = 7$), $M = 9{,}999$ permutations for Moran's *I*, Geary's *C*, LISA, and Getis-Ord $G_i^*$, OLS + residual Moran's *I* + 5 Anselin LM tests, SAR/SEM/SDM MLE + exact Expected Fisher Information, 3 nested LR/Wald tests, and $B = 1{,}000$ SDM LeSage–Pace Monte Carlo impact draws ($Q = 100$, $P = 200$ Hutchinson probes). Warm timings report the median of 3 runs.
+**Workload (`benchmarks/data/scale.csv`):** $n = 3{,}108$ spatial units (matching the 3,108 contiguous U.S. counties), $k = 6$ tie-free Haversine nearest neighbors ($\mathrm{nnz} = 18{,}648$, row-standardized), $p = 6$ covariates plus intercept ($k_X = 7$), $M = 9{,}999$ permutations for Moran's *I*, Geary's *C*, LISA, and Getis-Ord $G_i^*$, OLS + Cliff–Ord residual Moran's *I* + 5 Anselin LM tests, SAR/SEM/SDM MLE + exact Expected Fisher Information, 3 nested LR/Wald tests, and $B = 1{,}000$ SDM LeSage–Pace Monte Carlo impact draws ($Q = 100$, $P = 200$ Hutchinson probes). Warm timings report the median of 3 runs unless noted.
 
-### Table 1 — Fleet End-to-End Benchmark (`benchmarks/results.json`)
+### Table 1 — Same-Host Fleet End-to-End Benchmark (`benchmarks/results.json`, `scale.csv`)
 
-| Entry | Host & CPU | Engine / Version | Threads | Median (ms) | Min – Max (ms) | Cold Compute (ms) | CSV Load (ms) | Peak RSS (MiB) | Speedup vs. Same-Host Rust |
+| Entry | Host & Hardware | Engine / Version | Threads | Median (ms) | Min – Max (ms) | Cold Compute / E2E (ms) | CSV Load (ms) | Peak RSS (MiB) | Same-Host Speedup |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| `rust_ms5` | `ms5` (Apple M5 Max, 36 GB, arm64) | Rust `--release` `0.1.0` | 18 | **1,527.10** | 1,413.45 – 1,613.80 | 1,555.13 | 2.92 | —† | **1.00×** |
-| `python_ms5` | `ms5` (Apple M5 Max, 36 GB, arm64) | Python `3.12.14` / SciPy `SuperLU` | — | 4,314.36 | 4,302.27 – 4,408.80 | — | 1.27 | 399.73 (413.98 proc) | **2.83× slower** |
-| `rust_m4` | `m4` (Apple M4, arm64) | Rust `--release` `0.1.0` | 10 | **1,982.65** | 1,979.70 – 2,013.27 | 2,370.60 | 3.35 | — | **1.00×** |
-| `python_m4` | `m4` (Apple M4, arm64) | Python `3.12.13` / SciPy `SuperLU` | — | 4,937.35 | 4,933.18 – 4,944.58 | — | 1.31 | 372.50 (386.59 proc) | **2.49× slower** |
+| `rust_ms5` | `ms5` (Apple M5 Max, 36 GB, arm64) | Rust `--release` `0.1.0` | 18 | **1,602.14** | 1,457.81 – 1,670.89 | 1,413.23 / 1,416.37 | 3.14 | —† | **1.00×** |
+| `python_ms5` | `ms5` (Apple M5 Max, 36 GB, arm64) | Python `3.12.14` / SciPy `SuperLU` | — | 4,459.57 | 4,289.23 – 4,471.68 | — | 1.22 | 400.70 (415.03 proc) | **2.78× slower** |
+| `rust_m5` | `m5` (Apple M5, 24 GB, arm64) | Rust `--release` `0.1.0` | 10 | **2,106.20** | 2,006.49 – 2,241.54 | 2,068.34 / 2,071.70 | 3.35 | — | **1.00×** |
+| `r_m5` | `m5` (Apple M5, 24 GB, arm64) | R `4.6.2` (`2026-10-29`) | — | 8,204.00 | 7,646.00 – 9,130.00 | — | — | — | **3.90× slower** |
+| `rust_mm4` | `mm4` (Apple M4 Mac Mini, arm64) | Rust `--release` `0.1.0` | 10 | **2,960.36** | 2,576.66 – 3,844.67 | 3,672.22 / 3,688.36 | 16.14 | — | **1.00×** |
+| `stata_mm4` | `mm4` (Apple M4 Mac Mini, arm64) | StataNow `19.5 SE` (Mata) | — | 42,272.00‡ | 42,272.00 (1 of 3) | 42,272.00 / 42,310.00 | 38.00 | — | **14.28× slower** |
+| `rust_m4` | `m4` (Apple M4 MacBook Air, arm64) | Rust `--release` `0.1.0` | 10 | **2,298.24** | 2,231.94 – 2,523.53 | 2,397.53 / 2,402.70 | 5.16 | — | **1.00×** |
+| `python_m4` | `m4` (Apple M4 MacBook Air, arm64) | Python `3.12.13` / SciPy `SuperLU` | — | 4,937.65 | 4,914.38 – 4,954.53 | — | 1.43 | 372.42 (386.50 proc) | **2.15× slower** |
+| `rust_b1` | `b1` (Linux x86_64) | — | — | *not populated (`null`)* | — | — | — | — | — |
 
-`rust_ms5` cold end-to-end time (including CSV load) is `1,558.05 ms`; `rust_m4` cold end-to-end time is `2,373.95 ms`.
-
-†`benchmarks/results.json` does not store `peak_rss_mb` for Rust entries. In the standalone `benchmarks/compare_parity.py` run on `ms5`, Rust `--release` peaked at **96.59 MiB** RSS versus **400.39 MiB** for Python/SciPy (**4.15×** lower memory footprint).
-
-**Unpopulated / Failed Fleet Slots in `benchmarks/results.json`:**
-- `r_m5`: `null` (`diagnostics.r_rc = -1`; remote `rsync` returned exit code 12: `benchmarks/results.json: No such file or directory`).
-- `stata_mm4`: `null` (`diagnostics.stata_rc = -1`; remote aggregation slot empty).
-- `rust_m5`, `rust_mm4`, `rust_b1`: `null` (not populated in the `2026-12-29T10:10:02Z` sweep).
+- †`benchmarks/results.json` does not record `peak_rss_mb` for Rust entries. In a standalone `python3 benchmarks/compare_parity.py` run on `ms5`, Rust `--release` peaked at **85.30 MiB** RSS on `scale.csv` versus **411.92 MiB** Python process RSS (**4.83×** lower memory footprint).
+- ‡StataNow 19.5 SE was capped to 1 of 3 iterations on `scale.csv` because a single pass exceeded 22 s (keeping total Stata benchmark runtime under 60 s). Same-host speedup on `mm4` is **14.28×**; cross-host comparison against `rust_ms5` (`1,602.14 ms`) is **26.38×**.
+- `r_m5` `parity.csv` ($n=400$) runtime: `505.00 ms` (vs. `rust_parity` on `ms5`: `131.34 ms`); `stata_mm4` `parity.csv` ($n=400$) runtime: `1,557.00 ms` total (`1,296.00 ms` compute, `252.00 ms` Queen).
+- Honest disclosure: `engines.rust_b1` is `null` in `benchmarks/results.json` (unpopulated in the `2026-12-29T10:48:45Z` sweep, even though `diagnostics.b1_rc = 0`).
 
 ### Table 2 — Per-Stage Median Breakdown (`benchmarks/results.json`, `scale.csv`)
 
-| Stage | `ms5` Rust (ms) | `ms5` Python (ms) | `ms5` Speedup | `m4` Rust (ms) | `m4` Python (ms) | `m4` Speedup |
-|---|---:|---:|---:|---:|---:|---:|
-| Weights (`knn`, $k=6$ Haversine) | 1.91 | 2.96 | **1.55×** | 3.31 | 3.27 | 0.99× |
-| Global Moran's *I* (9,999 perms) | 11.90 | 203.20 | **17.08×** | 23.40 | 219.73 | **9.39×** |
-| Global Geary's *C* (9,999 perms) | 12.54 | 196.20 | **15.65×** | 23.61 | 225.84 | **9.57×** |
-| Local Moran LISA (9,999 cond. perms) | 67.93 | 580.35 | **8.54×** | 142.69 | 682.28 | **4.78×** |
-| Getis-Ord $G_i^*$ (9,999 cond. perms) | 60.97 | 578.71 | **9.49×** | 118.93 | 678.31 | **5.70×** |
-| Anselin LM Diagnostics (5 tests) | 1.18 | 1.16 | 0.98× | 1.23 | 0.87 | 0.70× |
-| SAR MLE + Fisher Info | 330.96 | 841.36 | **2.54×** | 443.93 | 973.68 | **2.19×** |
-| SEM MLE + Fisher Info | 387.76 | 874.41 | **2.26×** | 514.33 | 986.80 | **1.92×** |
-| SDM MLE + Fisher Info | 528.34 | 969.21 | **1.83×** | 668.36 | 1,047.78 | **1.57×** |
-| LeSage–Pace Impacts (1,000 MC draws) | 17.85 | 107.24 | **6.01×** | 45.21 | 116.65 | **2.58×** |
+| Stage | `ms5` Rust (ms) | `ms5` Python (ms) | `ms5` Speedup | `m4` Rust (ms) | `m4` Python (ms) | `m4` Speedup | `mm4` Rust (ms) | `mm4` Stata (ms) | `mm4` Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Weights (`knn`, $k=6$ Haversine) | 2.10 | 2.97 | **1.41×** | 5.64 | 3.38 | 0.60× | 7.04 | 7,243.00 | **1,028.39×** |
+| Global Moran's *I* (9,999 perms) | 14.46 | 195.23 | **13.50×** | 33.15 | 231.72 | **6.99×** | 37.39 | 4,052.00 | **108.36×** |
+| Global Geary's *C* (9,999 perms) | 12.84 | 211.26 | **16.45×** | 36.49 | 242.43 | **6.64×** | 38.41 | 4,451.00 | **115.87×** |
+| Local Moran LISA (9,999 cond. perms) | 73.11 | 586.34 | **8.02×** | 185.11 | 698.44 | **3.77×** | 267.48 | 1,420.00 | **5.31×** |
+| Getis-Ord $G_i^*$ (9,999 cond. perms) | 72.20 | 602.14 | **8.34×** | 150.42 | 690.33 | **4.59×** | 231.06 | 1,361.00 | **5.89×** |
+| Anselin LM Diagnostics (5 tests) | 1.32 | 0.96 | 0.73× | 1.33 | 0.96 | 0.72× | 2.72 | 851.00 | **312.64×** |
+| SAR MLE + Fisher Info | 370.07 | 865.03 | **2.34×** | 510.40 | 954.32 | **1.87×** | 594.65 | 8,836.00 | **14.86×** |
+| SEM MLE + Fisher Info | 437.17 | 882.91 | **2.02×** | 577.49 | 966.54 | **1.67×** | 647.32 | 7,139.00 | **11.03×** |
+| SDM MLE + Fisher Info | 548.66 | 948.40 | **1.73×** | 737.55 | 1,017.79 | **1.38×** | 806.54 | 6,460.00 | **8.01×** |
+| LeSage–Pace Impacts (1,000 MC draws) | 24.40 | 108.86 | **4.46×** | 59.31 | 119.41 | **2.01×** | 73.39 | 454.00 | **6.19×** |
 
-### Table 3 — Standalone R 4.6.2 & StataNow 19.5 SE Oracle Artifacts
+*Note on `m5`:* `rust_m5` per-stage medians (ms) are `weights 3.26`, `moran 26.03`, `geary 26.01`, `lisa 153.12`, `getis_ord 115.79`, `anselin_lm 1.30`, `sar_mle 527.57`, `sem_mle 527.16`, `sdm_mle 671.94`, `impacts 44.67`. `r_m5` only records aggregate `scale_ms_median` (`8,204.00 ms`) and `scale_runs_ms` (`9,130.00 / 8,204.00 / 7,646.00 ms`) in `benchmarks/results.json`.
 
-The following two oracle JSON files sit alongside `results.json` in `benchmarks/` and were verified against Rust by `benchmarks/compare_parity.py`. Because R and Stata ran on dedicated fleet hosts rather than `ms5`, cross-host speedup ratios below are indicative; Tables 1–2 give exact same-host comparisons.
+### Table 3 — Real Empirical Validation (`CDC PLACES + ACS 5-Year 2017–2021`)
 
-| Artifact | Engine / Version | `scale.csv` Median (ms) | Runs (ms) | Parity `n=400` (ms) | Ratio vs. `rust_ms5` (`1,527.10 ms`) | Ratio in `compare_parity.py` (`1,400.86 ms`) |
-|---|---|---:|---|---:|---:|---:|
-| `benchmarks/r_results.json` | R `4.6.2` (`2026-10-29`) | **7,352.00** | 7,757 / 7,352 / 7,220 | 429.00 | **4.81×** | **5.25×** |
-| `benchmarks/stata_results.json` | StataNow `19.5 SE` (Mata) | **40,102.00**‡ | 40,102 (1 of 3) | 1,304.00 (k-NN6) / 228.00 (Queen) | **26.26×** | **28.63×** |
-
-‡StataNow 19.5 SE was capped to 1 of 3 iterations on `scale.csv` because a single pass exceeded 22 s (cold end-to-end including load: `40,132.00 ms`; CSV load: `30.00 ms`). Stata per-stage breakdown on `scale.csv`: `weights 5,769 ms`, `moran 3,915 ms`, `geary 4,186 ms`, `lisa 1,403 ms`, `getis_ord 1,354 ms`, `anselin_lm 382 ms`, `sar_mle 9,218 ms`, `sem_mle 6,756 ms`, `sdm_mle 6,418 ms`, `impacts 696 ms` (`total 40,101 ms`).
-
-### Real Empirical Validation (`CDC PLACES + ACS 5-Year 2017–2021`)
-
-Validated on `benchmarks/data/real_cdc_places.csv` ($n = 2{,}149$ complete U.S. Census tracts across 29 states and 228 counties, dependent variable `POV150`, $k = 6$ Euclidean nearest neighbors; see [docs/DATA_PROVENANCE.md](docs/DATA_PROVENANCE.md)). Exact empirical values from `benchmarks/results.json` (`python_ms5.real_cdc_places`) and parity diffs from `benchmarks/compare_parity.py`:
+Validated on `benchmarks/data/real_cdc_places.csv` ($n = 2{,}149$ complete U.S. Census tracts across 29 states and 228 counties, dependent variable `POV150`, $k = 6$ Euclidean nearest neighbors; see [docs/DATA_PROVENANCE.md](docs/DATA_PROVENANCE.md)). Exact estimates come from `benchmarks/results.json` (`python_ms5.real_cdc_places`, Python total `662.61 ms`); Rust parity diffs and runtime come from the standalone `python3 benchmarks/compare_parity.py` check on `ms5`:
 
 | Metric | Estimate | Rust vs. Python Check |
 |---|---:|---|
 | Global Moran's *I* | `0.403367` ($p_{\text{rand}} = 9.03 \times 10^{-257}$) | Autocorr `max_abs_diff = 1.82e-12` (30 checks, tol `1e-10`) |
 | Global Geary's *C* | `0.598897` ($p_{\text{rand}} = 9.78 \times 10^{-199}$) | PASS |
-| SAR MLE ($\hat{\rho}$, $\ell$) | $\hat{\rho} = 0.238774$, $\ell = -7631.2580$ ($\hat{\sigma}^2_{\text{ML}} = 70.5038$) | MLE `max_abs_diff = 5.90e-08` (188 checks, tol `1e-07`) |
-| SEM MLE ($\hat{\lambda}$, $\ell$) | $\hat{\lambda} = 0.452489$, $\ell = -7607.7528$ ($\hat{\sigma}^2_{\text{ML}} = 67.1317$) | PASS |
-| SDM MLE ($\hat{\rho}$, $\ell$) | $\hat{\rho} = 0.366012$, $\ell = -7554.3937$ ($\hat{\sigma}^2_{\text{ML}} = 64.7676$) | PASS |
-| Runtime (`ms5`) | Rust `73.38 ms` (21.44 MiB RSS) vs. Python `638.49 ms` | **8.70×** (`compare_parity.py`) |
+| SAR MLE ($\hat{\rho}$, $\text{SE}$, $\ell$) | $\hat{\rho} = 0.238774$ ($\text{SE} = 0.018617$), $\ell = -7631.2580$ ($\hat{\sigma}^2_{\text{ML}} = 70.5038$) | MLE `max_abs_diff = 5.90e-08` (188 checks, tol `1e-07`) |
+| SEM MLE ($\hat{\lambda}$, $\text{SE}$, $\ell$) | $\hat{\lambda} = 0.452489$ ($\text{SE} = 0.025316$), $\ell = -7607.7528$ ($\hat{\sigma}^2_{\text{ML}} = 67.1317$) | PASS |
+| SDM MLE ($\hat{\rho}$, $\text{SE}$, $\ell$) | $\hat{\rho} = 0.366012$ ($\text{SE} = 0.028186$), $\ell = -7554.3937$ ($\hat{\sigma}^2_{\text{ML}} = 64.7676$) | PASS |
+| Standalone `compare_parity.py` (`ms5`) | Rust `73.87 ms` (`21.23 MiB` RSS) vs. Python `646.13 ms` | **8.75×** faster |
 
 ---
 
@@ -242,35 +234,37 @@ fn run_spatial(
 
 Parity targets are **$\le 10^{-10}$** absolute error for autocorrelation statistics (Moran's *I*, Geary's *C*, analytical moments, LISA, $G_i^*$, Cliff–Ord invariants) and **$\le 10^{-7}$** absolute error for spatial MLE estimates ($\hat{\rho}$, $\hat{\lambda}$, $\hat{\beta}$, $\hat{\theta}$, $\hat{\sigma}^2_{\text{ML}}$, $\ell$, SEs, LM diagnostics, nested tests, and exact point impacts).
 
-### Table 4 — Exact Parity from `benchmarks/results.json` (Rust vs. Python/SciPy on `ms5`)
+### Table 4 — Exact Scale Parity (`scale.csv`, $n=3{,}108$, $k=6$) from `benchmarks/results.json`
 
-| Parameter | `scale.csv` ($n=3{,}108$, $k=6$) `abs_diff` | `parity.csv` ($n=400$, $k=6$) `abs_diff` | Target Tol | Status |
-|---|---:|---:|---:|---|
-| Moran's *I* | `2.220e-16` | `5.551e-17` | `1e-10` | PASS |
-| Geary's *C* | `1.110e-16` | `1.110e-16` | `1e-10` | PASS |
-| OLS Residual Moran's *I* | — | `4.996e-16` | `1e-10` | PASS |
-| SAR $\hat{\rho}$ | `3.572e-11` | `4.136e-09` | `1e-07` | PASS |
-| SAR SE($\hat{\rho}$) | `5.064e-13` | `1.518e-10` | `1e-07` | PASS |
-| SAR $\ell$ | `9.095e-13` | `5.684e-14` | `1e-07` | PASS |
-| SEM $\hat{\lambda}$ | `1.822e-08` | `3.620e-09` | `1e-07` | PASS |
-| SEM $\ell$ | `4.547e-13` | `0.000e+00` | `1e-07` | PASS |
-| SDM $\hat{\rho}$ | `6.044e-09` | `8.720e-09` | `1e-07` | PASS |
-| SDM $\ell$ | `4.547e-13` | `5.684e-14` | `1e-07` | PASS |
+Comparing `rust_ms5` against `python_ms5.scale`, `r_m5.scale_key_estimates`, and `stata_mm4.scale_key_estimates`:
 
-### Table 5 — Full Cross-Engine Parity Summary (`benchmarks/compare_parity.py` & [docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md))
+| Parameter | Rust (`rust_ms5`) | vs. Python/SciPy | vs. R `4.6.2` | vs. StataNow `19.5 SE` | Target Tol | Status |
+|---|---:|---:|---:|---:|---:|---|
+| Moran's *I* | `0.43027096505532353` | `2.220e-16` | `7.216e-16` | `5.551e-17` | `1e-10` | PASS |
+| Geary's *C* | `0.5734243579396755` | `1.110e-16` | `4.108e-15` | `1.110e-16` | `1e-10` | PASS |
+| SAR $\hat{\rho}$ | `0.5623171011300898` | `3.572e-11` | `2.846e-09` | `5.917e-10` | `1e-07` | PASS |
+| SAR $\ell$ | `-3685.4862405602585` | `9.095e-13` | `4.547e-13` | `4.547e-13` | `1e-07` | PASS |
+| SEM $\hat{\lambda}$ | `0.7738066958888621` | `1.822e-08` | `6.945e-09` | `7.641e-09` | `1e-07` | PASS |
+| SEM $\ell$ | `-3969.8745818082157` | `4.547e-13` | `4.093e-12` | `4.547e-13` | `1e-07` | PASS |
+| SDM $\hat{\rho}$ | `0.49215756607810845` | `6.044e-09` | `7.015e-09` | `9.573e-09` | `1e-07` | PASS |
+| SDM $\ell$ | `-3581.7720788506367` | `4.547e-13` | `9.095e-13` | `0.000e+00` | `1e-07` | PASS |
 
-| Benchmark Suite | Oracle | Autocorr Max Abs Diff (Tol `1e-10`) | MLE Max Abs Diff (Tol `1e-07`) | Status |
-|---|---|---:|---:|---|
-| `parity.csv` ($n=400$, $k=6$ Haversine) | Python / SciPy | `2.27e-13` (30 checks) | `5.61e-08` (224 checks) | PASS |
-| `parity.csv` ($n=400$, $20\times 20$ Queen) | Python / SciPy | `1.42e-14` (30 checks) | `7.15e-09` (224 checks) | PASS |
-| `scale.csv` ($n=3{,}108$, $k=6$ Haversine) | Python / SciPy | `2.22e-16` (2 checks) | `1.82e-08` (10 checks) | PASS |
-| `real_cdc_places.csv` ($n=2{,}149$ tracts) | Python / SciPy | `1.82e-12` (30 checks) | `5.90e-08` (188 checks) | PASS |
-| `parity.csv` ($n=400$, $k=6$ Haversine) | R `4.6.2` | `4.77e-12` (30 checks) | `5.45e-08` (224 checks) | PASS |
-| `scale.csv` ($n=3{,}108$, $k=6$ Haversine) | R `4.6.2` | `4.11e-15` (2 checks) | `7.02e-09` (10 checks) | PASS |
-| `parity.csv` ($n=400$, $k=6$ Haversine) | StataNow `19.5 SE` Mata | `2.27e-13` (30 checks) | `3.37e-09` (224 checks) | PASS |
-| `parity.csv` ($n=400$, $20\times 20$ Queen) | StataNow `19.5 SE` Mata | `3.55e-15` (30 checks) | `7.91e-09` (224 checks) | PASS |
-| `scale.csv` ($n=3{,}108$, $k=6$ Haversine) | StataNow `19.5 SE` Mata | `1.11e-16` (2 checks) | `9.57e-09` (10 checks) | PASS |
-| `parity.csv` ($n=400$, built-in `regress`/`spregress, ml`/`estat impact`) | StataNow `19.5 SE` Built-in | — | `5.01e-08` (14 checks) | PASS |
+**Cross-host Rust determinism:** `rust_ms5` vs. `rust_m5`, `rust_mm4`, and `rust_m4` yields `max_abs_diff = 0.000e+00` across all numeric `key_estimates`.
+
+### Table 5 — Full Cross-Engine Parity Suites (`benchmarks/results.json` & `benchmarks/compare_parity.py`)
+
+| Benchmark Suite | Oracle | Source | Autocorr Max Abs Diff (Tol `1e-10`) | MLE Max Abs Diff (Tol `1e-07`) | Status |
+|---|---|---|---:|---:|---|
+| `parity.csv` ($n=400$, $k=6$ Haversine) | Python / SciPy (`python_ms5.parity`) | `results.json` | `2.274e-13` (30 checks) | `5.611e-08` (224 checks) | PASS |
+| `parity.csv` ($n=400$, $k=6$ Haversine) | R `4.6.2` (`r_m5.parity_metrics`) | `results.json` | `4.775e-12` (30 checks) | `5.454e-08` (224 checks) | PASS |
+| `parity.csv` ($n=400$, $k=6$ Haversine) | StataNow `19.5 SE` Mata (`stata_mm4.parity_metrics`) | `results.json` | `2.274e-13` (30 checks) | `3.369e-09` (224 checks) | PASS |
+| `parity.csv` ($n=400$, built-in `regress`/`spregress, ml`/`estat impact`) | StataNow `19.5 SE` Built-in (`stata_mm4.stata_builtin_checks`) | `results.json` | — | `5.010e-08` (14 checks) | PASS |
+| `scale.csv` ($n=3{,}108$, $k=6$ Haversine) | Python / SciPy (`python_ms5.scale`) | `results.json` | `2.220e-16` (2 checks) | `1.822e-08` (10 checks) | PASS |
+| `scale.csv` ($n=3{,}108$, $k=6$ Haversine) | R `4.6.2` (`r_m5.scale_key_estimates`) | `results.json` | `4.108e-15` (2 checks) | `7.015e-09` (10 checks) | PASS |
+| `scale.csv` ($n=3{,}108$, $k=6$ Haversine) | StataNow `19.5 SE` Mata (`stata_mm4.scale_key_estimates`) | `results.json` | `1.110e-16` (2 checks) | `9.573e-09` (10 checks) | PASS |
+| `parity.csv` ($n=400$, $20\times 20$ Queen) | Python / SciPy | `compare_parity.py` | `1.42e-14` (30 checks) | `7.15e-09` (224 checks) | PASS |
+| `parity.csv` ($n=400$, $20\times 20$ Queen) | StataNow `19.5 SE` Mata | `compare_parity.py` | `3.55e-15` (30 checks) | `7.91e-09` (224 checks) | PASS |
+| `real_cdc_places.csv` ($n=2{,}149$ tracts) | Python / SciPy | `compare_parity.py` | `1.82e-12` (30 checks) | `5.90e-08` (188 checks) | PASS |
 
 ### Local CI & Reproduction
 
@@ -290,10 +284,10 @@ See [docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md) for the complete adversarial nu
 
 ## Honest Limitations & Engineering Notes
 
-- **Where Rust wins most vs. where BLAS ties:** Rust delivers the largest speedups on permutation and Monte Carlo loops (Moran's *I* **17.08×**, Geary's *C* **15.65×**, Getis-Ord $G_i^*$ **9.49×**, LISA **8.54×**, LeSage–Pace impacts **6.01×** on `ms5`) and uses ~**4×** less RAM (`96.59 MiB` vs. `400.39 MiB` Python RSS in `compare_parity.py`). On the ~1 ms dense Anselin LM micro-kernel, vendor BLAS edges out pure-Rust loops slightly (`1.18 ms` vs. `1.16 ms` on `ms5`; `1.23 ms` vs. `0.87 ms` on `m4`).
-- **Multi-core vs. serial bottlenecks:** Moving from 10 threads (`m4`, `1,982.65 ms`) to 18 threads (`ms5`, `1,527.10 ms`) scales permutation tests and impacts sharply (`2.0×–2.5×`). However, individual Gilbert–Peierls Sparse LU factorizations and sequential Brent polish iterations run single-threaded, capping SAR/SEM/SDM MLE speedups over SuperLU at **1.83×–2.54×**.
+- **Where Rust wins most vs. where C/BLAS edges ahead:** On `ms5`, Rust delivers the largest speedups on permutation and Monte Carlo loops (Geary's *C* **16.45×**, Moran's *I* **13.50×**, Getis-Ord $G_i^*$ **8.34×**, LISA **8.02×**, LeSage–Pace impacts **4.46×** vs. Python; up to **115.87×** on Geary's *C* and **1,028.39×** on k-NN weights vs. StataNow Mata on `mm4`) and uses **4.83×** less RAM (`85.30 MiB` vs. `411.92 MiB` Python RSS in `compare_parity.py`). On the sub-millisecond dense Anselin LM micro-kernel (`1.32 ms` vs. `0.96 ms` on `ms5`; `1.33 ms` vs. `0.96 ms` on `m4`) and `m4` k-NN weights (`5.64 ms` vs. `3.38 ms`), NumPy/SciPy C/BLAS slightly edges out pure-Rust loops.
+- **Single-core vs. multi-core scaling:** Moving from 10 threads (`m5` `2,106.20 ms`, `m4` `2,298.24 ms`) to 18 threads (`ms5` `1,602.14 ms`) cuts permutation and impact runtimes by ~`1.6×–2.8×`. However, individual Gilbert–Peierls Sparse LU factorizations and sequential Brent polish steps run single-threaded, bounding SAR/SEM/SDM MLE speedups over SuperLU to **1.73×–2.34×** on `ms5` (**1.38×–1.87×** on `m4`).
 - **Conservative permutation benchmark:** `spatial-core` draws independent per-unit neighbor subsets ($n \times M$ draws) for LISA and $G_i^*$, whereas Python/R/Stata reuse shared permutation batches across units.
-- **Optimization tolerance difference:** SciPy's `minimize_scalar(method="bounded")` enforces an internal $\sqrt{\epsilon_{\text{mach}}} \approx 1.49 \times 10^{-8}$ relative floor, which accounts for the ~$5.6 \times 10^{-8}$ gap vs. Rust; against StataNow Mata's exact Brent (`zeps = 1e-16`), Rust agrees to `3.37e-09`.
+- **Optimization tolerance difference:** SciPy's `minimize_scalar(method="bounded")` enforces an internal $\sqrt{\epsilon_{\text{mach}}} \approx 1.49 \times 10^{-8}$ relative floor, which explains the `5.611e-08` gap vs. Python compared with `3.369e-09` vs. StataNow Mata's exact Brent (`zeps = 1e-16`).
 - **Large-$n$ & edge-case boundaries:** Sparse LU fill-in grows on dense or non-planar graphs; for very large matrices where LU fill-in dominates, switch to `--logdet mc` (Barry & Pace 1999). Power-series impact traces automatically fall back to exact Sparse LU when $|\rho|\rho_{\text{spec}}(W) \ge 0.92$. Units with zero neighbors (islands) are rejected by default under `IslandPolicy::Reject`; opt into `IslandPolicy::ZeroRow` explicitly when modeling disconnected graphs.
 
 ---
