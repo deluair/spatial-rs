@@ -1690,7 +1690,7 @@ def main() -> None:
 
     if args.dataset in ("scale", "all"):
         s_path = data_dir / "scale.csv"
-        results["scale"] = benchmark_scale(
+        scale_res = benchmark_scale(
             s_path,
             k=args.k,
             permutations=args.scale_permutations,
@@ -1698,6 +1698,8 @@ def main() -> None:
             runs=args.runs,
             seed=args.seed,
         )
+        results["scale"] = scale_res
+        results["scale_ms_median"] = float(scale_res["median_ms"])
 
     real_path = data_dir / "real_cdc_places.csv"
     if args.dataset in ("real", "all") and real_path.exists():

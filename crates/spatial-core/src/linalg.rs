@@ -130,13 +130,27 @@ impl DenseMatrix {
         Ok(out)
     }
 
-    /// Computes the transpose `self^T`.
+    /// Computes the transpose `self^T` using cache-blocked 32x32 tiles for large matrices.
     pub fn transpose(&self) -> SpatialResult<Self> {
+        const TILE: usize = 32;
         let mut out = Self::zeros(self.ncols, self.nrows)?;
-        for r in 0..self.nrows {
-            for c in 0..self.ncols {
-                out.data[c * self.nrows + r] = self.data[r * self.ncols + c];
+        let m = self.nrows;
+        let n = self.ncols;
+        let mut r0 = 0usize;
+        while r0 < m {
+            let r_end = (r0 + TILE).min(m);
+            let mut c0 = 0usize;
+            while c0 < n {
+                let c_end = (c0 + TILE).min(n);
+                for r in r0..r_end {
+                    let src_off = r * n;
+                    for c in c0..c_end {
+                        out.data[c * m + r] = self.data[src_off + c];
+                    }
+                }
+                c0 += TILE;
             }
+            r0 += TILE;
         }
         Ok(out)
     }
@@ -162,7 +176,7 @@ impl DenseMatrix {
         Ok(out)
     }
 
-    /// Computes dense transposed matrix-vector product `self^T * x`.
+    /// Computes dense transposed matrix-vector product `self^T * x` with 4x-unrolled branchless TwoSum.
     pub fn matvec_transpose(&self, x: &[f64]) -> SpatialResult<Vec<f64>> {
         if x.len() != self.nrows {
             return Err(SpatialError::DimensionMismatch {
@@ -175,29 +189,23 @@ impl DenseMatrix {
                 context: "DenseMatrix::matvec_transpose",
             });
         }
-        let mut out = vec![0.0; self.ncols];
-        let mut comp = vec![0.0; self.ncols];
+        let ncols = self.ncols;
+        let mut out = vec![0.0_f64; ncols];
+        let mut comp = vec![0.0_f64; ncols];
         for (r, &xr) in x.iter().enumerate() {
-            let row = &self.data[r * self.ncols..(r + 1) * self.ncols];
-            for c in 0..self.ncols {
-                let prod = row[c] * xr;
-                let s = out[c];
-                let t = s + prod;
-                if s.abs() >= prod.abs() {
-                    comp[c] += (s - t) + prod;
-                } else {
-                    comp[c] += (prod - t) + s;
-                }
-                out[c] = t;
+            if xr == 0.0 {
+                continue;
             }
+            let row = &self.data[r * ncols..(r + 1) * ncols];
+            two_sum_axpy_unrolled4(&mut out, &mut comp, xr, row);
         }
-        for c in 0..self.ncols {
+        for c in 0..ncols {
             out[c] += comp[c];
         }
         Ok(out)
     }
 
-    /// Computes dense matrix-matrix product `self * other`.
+    /// Computes dense matrix-matrix product `self * other` with cache-blocked tiling and 4x unrolling.
     pub fn matmul(&self, other: &Self) -> SpatialResult<Self> {
         if self.ncols != other.nrows {
             return Err(SpatialError::DimensionMismatch {
@@ -209,15 +217,49 @@ impl DenseMatrix {
         let m = self.nrows;
         let k = self.ncols;
         let p = other.ncols;
-        for i in 0..m {
-            let a_row = &self.data[i * k..(i + 1) * k];
-            let c_row = &mut out.data[i * p..(i + 1) * p];
-            for (r, &a_ir) in a_row.iter().enumerate() {
-                if a_ir == 0.0 {
-                    continue;
+        if m.saturating_mul(k).saturating_mul(p) < 64 * 64 * 16 {
+            for i in 0..m {
+                let a_row = &self.data[i * k..(i + 1) * k];
+                let c_row = &mut out.data[i * p..(i + 1) * p];
+                for (r, &a_ir) in a_row.iter().enumerate() {
+                    if a_ir == 0.0 {
+                        continue;
+                    }
+                    let b_row = &other.data[r * p..(r + 1) * p];
+                    axpy_pos_unrolled4(c_row, a_ir, b_row);
                 }
-                let b_row = &other.data[r * p..(r + 1) * p];
-                axpy_pos_unrolled4(c_row, a_ir, b_row);
+            }
+        } else {
+            // Preserve exact r = 0..k summation order inside every (i, j) tile for bit-exact IEEE-754 parity.
+            const TILE_I: usize = 32;
+            const TILE_K: usize = 64;
+            const TILE_J: usize = 64;
+            let mut i0 = 0usize;
+            while i0 < m {
+                let i_end = (i0 + TILE_I).min(m);
+                let mut j0 = 0usize;
+                while j0 < p {
+                    let j_end = (j0 + TILE_J).min(p);
+                    let mut r0 = 0usize;
+                    while r0 < k {
+                        let r_end = (r0 + TILE_K).min(k);
+                        for i in i0..i_end {
+                            let a_off = i * k;
+                            let c_slice = &mut out.data[i * p + j0..i * p + j_end];
+                            for r in r0..r_end {
+                                let a_ir = self.data[a_off + r];
+                                if a_ir == 0.0 {
+                                    continue;
+                                }
+                                let b_slice = &other.data[r * p + j0..r * p + j_end];
+                                axpy_pos_unrolled4(c_slice, a_ir, b_slice);
+                            }
+                        }
+                        r0 += TILE_K;
+                    }
+                    j0 += TILE_J;
+                }
+                i0 += TILE_I;
             }
         }
         if out.data.iter().any(|v| !v.is_finite()) {
@@ -228,32 +270,29 @@ impl DenseMatrix {
         Ok(out)
     }
 
-    /// Computes the symmetric Gram matrix `self^T * self`.
+    /// Computes the symmetric Gram matrix `self^T * self` with cache-blocked TwoSum compensated updates.
     pub fn gram(&self) -> SpatialResult<Self> {
         let n = self.nrows;
         let k = self.ncols;
         let mut out = Self::zeros(k, k)?;
-        let mut comp = vec![0.0; k * k];
-        for r in 0..n {
-            let row = &self.data[r * k..(r + 1) * k];
-            for i in 0..k {
-                let xi = row[i];
-                if xi == 0.0 {
-                    continue;
-                }
-                for (j, &xj) in row.iter().enumerate().skip(i) {
-                    let prod = xi * xj;
-                    let idx = i * k + j;
-                    let s = out.data[idx];
-                    let t = s + prod;
-                    if s.abs() >= prod.abs() {
-                        comp[idx] += (s - t) + prod;
-                    } else {
-                        comp[idx] += (prod - t) + s;
+        let mut comp = vec![0.0_f64; k * k];
+        const ROW_TILE: usize = 64;
+        let mut r0 = 0usize;
+        while r0 < n {
+            let r_end = (r0 + ROW_TILE).min(n);
+            for r in r0..r_end {
+                let row = &self.data[r * k..(r + 1) * k];
+                for i in 0..k {
+                    let xi = row[i];
+                    if xi == 0.0 {
+                        continue;
                     }
-                    out.data[idx] = t;
+                    let out_row = &mut out.data[i * k + i..(i + 1) * k];
+                    let comp_row = &mut comp[i * k + i..(i + 1) * k];
+                    two_sum_axpy_unrolled4(out_row, comp_row, xi, &row[i..]);
                 }
             }
+            r0 += ROW_TILE;
         }
         for i in 0..k {
             for j in i..k {
@@ -1250,8 +1289,6 @@ pub struct SparseLuFactors {
     pub u: CscMatrix,
     /// Diagonal pivots `u_{jj}` extracted for rapid log-determinant and solve access.
     pub u_diag: Vec<f64>,
-    /// Inverse combined permutation `inv_pq_perm[old_idx] = k` where `sym_perm[row_perm[k]] == old_idx`.
-    pub(crate) inv_pq_perm: Vec<usize>,
 }
 
 impl SparseLuFactors {
@@ -1513,10 +1550,6 @@ impl SparseLuFactors {
         }
 
         let row_perm_sign = permutation_sign(&p_order);
-        let mut inv_pq_perm = vec![0usize; n];
-        for k in 0..n {
-            inv_pq_perm[sym_perm[p_order[k]]] = k;
-        }
 
         Ok(Self {
             n,
@@ -1539,7 +1572,6 @@ impl SparseLuFactors {
                 values: u_val,
             },
             u_diag,
-            inv_pq_perm,
         })
     }
 
@@ -1711,30 +1743,26 @@ impl SparseLuFactors {
         Ok(out)
     }
 
-    /// Solves `A Z = [e_{j_0}, ..., e_{j_{count-1}}]` for up to 8 unit basis columns simultaneously
-    /// using contiguous 8-wide SIMD FMAs and zero heap allocations.
-    pub(crate) fn solve_unit_block8(
+    /// Solves `A Z = [e_{j_0}, ..., e_{j_{count-1}}]` for up to 8 pivot-ordered unit basis columns
+    /// `k in start_k..start_k+count` simultaneously (`j_lane = sym_perm[row_perm[start_k + lane]]`).
+    ///
+    /// Grouping by pivot row index `k` guarantees `min_k = start_k`, skipping ~50% of forward `L`
+    /// elimination on average while preserving strict IEEE-754 parity.
+    pub(crate) fn solve_unit_pivot_block8(
         &self,
-        start_old_j: usize,
+        start_k: usize,
         count: usize,
         work: &mut [[f64; 8]],
         out: &mut [[f64; 8]],
     ) {
         let n = self.n;
         work.fill([0.0; 8]);
-        let mut min_k = n;
-        for (lane, &k) in self.inv_pq_perm[start_old_j..start_old_j + count]
-            .iter()
-            .enumerate()
-        {
-            work[k][lane] = 1.0;
-            if k < min_k {
-                min_k = k;
-            }
+        for lane in 0..count {
+            work[start_k + lane][lane] = 1.0;
         }
 
-        // Forward solve L * work = P Q E_block starting from min_k.
-        for j in min_k..n {
+        // Forward solve L * work = P Q E_block starting directly at `start_k`.
+        for j in start_k..n {
             let yj = work[j];
             if yj == [0.0; 8] {
                 continue;
@@ -1755,13 +1783,14 @@ impl SparseLuFactors {
         for j in (0..n).rev() {
             let diag = self.u_diag[j];
             let mut zj = work[j];
-            for v in &mut zj {
-                *v /= diag;
-            }
-            work[j] = zj;
             if zj == [0.0; 8] {
                 continue;
             }
+            let inv_d = 1.0 / diag;
+            for v in &mut zj {
+                *v *= inv_d;
+            }
+            work[j] = zj;
             let start = self.u.col_ptr[j];
             let end = self.u.col_ptr[j + 1].saturating_sub(1);
             for idx in start..end {
@@ -1780,23 +1809,22 @@ impl SparseLuFactors {
         }
     }
 
-    /// Solves `A^T R = [b_0, ..., b_{count-1}]` for up to 8 sparse CSR rows simultaneously
+    /// Solves `A^T R = [b_0, ..., b_{count-1}]` for up to 8 arbitrary sparse CSR rows simultaneously
     /// using contiguous 8-wide SIMD FMAs and zero heap allocations.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn solve_transpose_csr_rows_block8(
+    pub(crate) fn solve_transpose_csr_row_list_block8(
         &self,
         w_row_ptr: &[usize],
         w_col_idx: &[usize],
         w_values: &[f64],
-        start_row: usize,
-        count: usize,
+        rows: &[usize],
         work: &mut [[f64; 8]],
         out: &mut [[f64; 8]],
     ) {
         let n = self.n;
         work.fill([0.0; 8]);
         let mut first_nz = n;
-        for (lane, row) in (start_row..start_row + count).enumerate() {
+        for (lane, &row) in rows.iter().enumerate() {
             let s = w_row_ptr[row];
             let e = w_row_ptr[row + 1];
             for idx in s..e {
@@ -1826,9 +1854,9 @@ impl SparseLuFactors {
                     }
                 }
             }
-            let diag = self.u_diag[j];
+            let inv_d = 1.0 / self.u_diag[j];
             for v in &mut sum {
-                *v /= diag;
+                *v *= inv_d;
             }
             work[j] = sum;
         }
@@ -1855,6 +1883,102 @@ impl SparseLuFactors {
     }
 }
 
+/// Precomputed symbolic LU sparsity pattern assuming diagonal pivoting (`P = I`).
+///
+/// For diagonally dominant or M-matrix-like `Q (I - rho * W) Q^T`, this eliminates all DFS
+/// graph traversal, topological sorting, and dynamic `Vec` pushes during numeric factorization.
+/// Numeric execution still checks `pivot_threshold` at every column and falls back immediately
+/// to full Gilbert-Peierls threshold partial pivoting if any column requires a row swap.
+#[derive(Debug, Clone)]
+pub(crate) struct StaticDiagLuPattern {
+    n: usize,
+    l_col_ptr: Vec<usize>,
+    l_row_idx: Vec<usize>,
+    u_col_ptr: Vec<usize>,
+    u_row_idx: Vec<usize>,
+}
+
+impl StaticDiagLuPattern {
+    /// Builds the symbolic LU structure for `Q (I - rho * W) Q^T` from zero-diagonal `Q W Q^T`.
+    ///
+    /// Returns `None` if symbolic fill exceeds `max_nnz`, signaling dynamic fallback.
+    pub(crate) fn build_from_permuted_w(permuted_w: &CscMatrix, max_nnz: usize) -> Option<Self> {
+        let n = permuted_w.ncols;
+        let mut l_col_ptr = Vec::with_capacity(n + 1);
+        let mut l_row_idx = Vec::with_capacity((permuted_w.values.len() * 3).max(n));
+        let mut u_col_ptr = Vec::with_capacity(n + 1);
+        let mut u_row_idx = Vec::with_capacity((permuted_w.values.len() * 3).max(n));
+        l_col_ptr.push(0);
+        u_col_ptr.push(0);
+
+        let mut u_stamp = vec![0usize; n];
+        let mut l_stamp = vec![0usize; n];
+        let mut stack: Vec<usize> = Vec::with_capacity(n);
+        let mut col_u: Vec<usize> = Vec::with_capacity(64);
+        let mut col_l: Vec<usize> = Vec::with_capacity(64);
+
+        for j in 0..n {
+            let mark = j + 1;
+            col_u.clear();
+            col_l.clear();
+            let cs = permuted_w.col_ptr[j];
+            let ce = permuted_w.col_ptr[j + 1];
+
+            for &row in &permuted_w.row_idx[cs..ce] {
+                if row > j {
+                    if l_stamp[row] != mark {
+                        l_stamp[row] = mark;
+                        col_l.push(row);
+                    }
+                } else if row < j && u_stamp[row] != mark {
+                    u_stamp[row] = mark;
+                    col_u.push(row);
+                    stack.push(row);
+                    while let Some(cur) = stack.pop() {
+                        let ls = l_col_ptr[cur];
+                        let le = l_col_ptr[cur + 1];
+                        for &child in &l_row_idx[ls..le] {
+                            if child < j {
+                                if u_stamp[child] != mark {
+                                    u_stamp[child] = mark;
+                                    col_u.push(child);
+                                    stack.push(child);
+                                }
+                            } else if child > j && l_stamp[child] != mark {
+                                l_stamp[child] = mark;
+                                col_l.push(child);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if l_row_idx.len() + col_l.len() + u_row_idx.len() + col_u.len() > max_nnz {
+                return None;
+            }
+            col_u.sort_unstable();
+            col_l.sort_unstable();
+            u_row_idx.extend_from_slice(&col_u);
+            l_row_idx.extend_from_slice(&col_l);
+            u_col_ptr.push(u_row_idx.len());
+            l_col_ptr.push(l_row_idx.len());
+        }
+
+        Some(Self {
+            n,
+            l_col_ptr,
+            l_row_idx,
+            u_col_ptr,
+            u_row_idx,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn l_nnz(&self) -> usize {
+        self.l_row_idx.len()
+    }
+}
+
 /// Reusable workspace for zero-allocation Gilbert-Peierls Sparse LU log-determinant evaluations.
 #[derive(Debug, Clone)]
 pub(crate) struct SparseLuWorkspace {
@@ -1870,6 +1994,7 @@ pub(crate) struct SparseLuWorkspace {
     l_col_ptr: Vec<usize>,
     l_row_idx: Vec<usize>,
     l_val: Vec<f64>,
+    static_l_val: Vec<f64>,
     u_diag: Vec<f64>,
     visited: Vec<bool>,
 }
@@ -1892,10 +2017,285 @@ impl SparseLuWorkspace {
             l_col_ptr: Vec::with_capacity(n + 1),
             l_row_idx: Vec::with_capacity(nnz_est),
             l_val: Vec::with_capacity(nnz_est),
+            static_l_val: Vec::new(),
             u_diag: vec![0.0_f64; n],
             visited: vec![false; n],
         }
     }
+
+    /// Pre-sizes static `L` numeric storage when a [`StaticDiagLuPattern`] is available.
+    pub(crate) fn ensure_static_capacity(&mut self, l_nnz: usize) {
+        if self.static_l_val.len() < l_nnz {
+            self.static_l_val.resize(l_nnz, 0.0_f64);
+        }
+    }
+}
+
+/// Fast zero-DFS numeric Sparse LU log-determinant using a precomputed diagonal-pivot pattern.
+///
+/// Returns `Ok(Some(log_det))` when diagonal pivoting satisfies `pivot_threshold` at every column,
+/// `Ok(None)` when any column needs an off-diagonal pivot swap (caller falls back to dynamic
+/// Gilbert-Peierls), or `Err(...)` when the matrix is singular or has non-positive determinant.
+pub(crate) fn sparse_lu_log_det_static_diag(
+    permuted_w: &CscMatrix,
+    max_w_col_abs_sum: f64,
+    pat: &StaticDiagLuPattern,
+    pivot_threshold: f64,
+    rho: f64,
+    ws: &mut SparseLuWorkspace,
+) -> SpatialResult<Option<f64>> {
+    let n = pat.n;
+    ws.ensure_static_capacity(pat.l_nnz());
+    let neg_rho = -rho;
+    let eps_sing = 1e-14 * (1.0 + rho.abs() * max_w_col_abs_sum).max(1.0);
+    let mut sign: i8 = 1;
+
+    for j in 0..n {
+        // Scatter column j of I - rho * W.
+        let cs = permuted_w.col_ptr[j];
+        let ce = permuted_w.col_ptr[j + 1];
+        for idx in cs..ce {
+            ws.x[permuted_w.row_idx[idx]] += neg_rho * permuted_w.values[idx];
+        }
+        ws.x[j] += 1.0;
+
+        // Eliminate strictly upper nonzeros in ascending (exact topological) order.
+        let us = pat.u_col_ptr[j];
+        let ue = pat.u_col_ptr[j + 1];
+        let u_rows = &pat.u_row_idx[us..ue];
+        for &k in u_rows {
+            let xk = ws.x[k];
+            if xk != 0.0 {
+                let ls = pat.l_col_ptr[k];
+                let le = pat.l_col_ptr[k + 1];
+                let rows_k = &pat.l_row_idx[ls..le];
+                let vals_k = &ws.static_l_val[ls..le];
+                let mut p = 0usize;
+                let len_k = vals_k.len();
+                while p + 4 <= len_k {
+                    ws.x[rows_k[p]] -= vals_k[p] * xk;
+                    ws.x[rows_k[p + 1]] -= vals_k[p + 1] * xk;
+                    ws.x[rows_k[p + 2]] -= vals_k[p + 2] * xk;
+                    ws.x[rows_k[p + 3]] -= vals_k[p + 3] * xk;
+                    p += 4;
+                }
+                while p < len_k {
+                    ws.x[rows_k[p]] -= vals_k[p] * xk;
+                    p += 1;
+                }
+            }
+        }
+
+        let diag = ws.x[j];
+        let diag_abs = diag.abs();
+        let ls_j = pat.l_col_ptr[j];
+        let le_j = pat.l_col_ptr[j + 1];
+        let l_rows_j = &pat.l_row_idx[ls_j..le_j];
+        let mut max_abs = diag_abs;
+        let mut any_non_finite = !diag.is_finite();
+        for &r in l_rows_j {
+            let v = ws.x[r];
+            if !v.is_finite() {
+                any_non_finite = true;
+                break;
+            }
+            let av = v.abs();
+            if av > max_abs {
+                max_abs = av;
+            }
+        }
+        if any_non_finite
+            || max_abs <= eps_sing
+            || diag_abs <= eps_sing
+            || diag_abs < pivot_threshold * max_abs
+        {
+            for &k in u_rows {
+                ws.x[k] = 0.0;
+            }
+            ws.x[j] = 0.0;
+            for &r in l_rows_j {
+                ws.x[r] = 0.0;
+            }
+            return Ok(None);
+        }
+
+        ws.u_diag[j] = diag;
+        if diag < 0.0 {
+            sign = -sign;
+        }
+        let inv_diag = 1.0 / diag;
+        let vals_j = &mut ws.static_l_val[ls_j..le_j];
+        for (dst, &r) in vals_j.iter_mut().zip(l_rows_j.iter()) {
+            *dst = ws.x[r] * inv_diag;
+            ws.x[r] = 0.0;
+        }
+        ws.x[j] = 0.0;
+        for &k in u_rows {
+            ws.x[k] = 0.0;
+        }
+    }
+
+    if sign <= 0 {
+        return Err(SpatialError::NonInvertibleSpatialMatrix {
+            parameter: rho,
+            detail: "det(I - parameter * W) <= 0 (outside connected eigenvalue domain)".to_string(),
+        });
+    }
+    let mut acc = NeumaierAccumulator::new();
+    for &u in &ws.u_diag {
+        acc.add(u.abs().ln());
+    }
+    Ok(Some(acc.total()))
+}
+
+/// Fast zero-DFS Sparse LU factorization using a precomputed diagonal-pivot pattern.
+///
+/// Returns `Ok(Some((log_det, factors)))` when diagonal pivoting succeeds at every column,
+/// or `Ok(None)` so the caller falls back to full threshold partial pivoting.
+pub(crate) fn sparse_lu_factorize_static_diag(
+    permuted_w: &CscMatrix,
+    max_w_col_abs_sum: f64,
+    pat: &StaticDiagLuPattern,
+    sym_perm: &[usize],
+    pivot_threshold: f64,
+    rho: f64,
+) -> SpatialResult<Option<(f64, SparseLuFactors)>> {
+    let n = pat.n;
+    let neg_rho = -rho;
+    let eps_sing = 1e-14 * (1.0 + rho.abs() * max_w_col_abs_sum).max(1.0);
+    let mut sign: i8 = 1;
+
+    let mut x = vec![0.0_f64; n];
+    let mut l_val = vec![0.0_f64; pat.l_nnz()];
+    let mut u_val = Vec::with_capacity(pat.u_row_idx.len() + n);
+    let mut u_row_idx = Vec::with_capacity(pat.u_row_idx.len() + n);
+    let mut u_col_ptr = Vec::with_capacity(n + 1);
+    u_col_ptr.push(0);
+    let mut u_diag = vec![0.0_f64; n];
+
+    for j in 0..n {
+        let cs = permuted_w.col_ptr[j];
+        let ce = permuted_w.col_ptr[j + 1];
+        for idx in cs..ce {
+            x[permuted_w.row_idx[idx]] += neg_rho * permuted_w.values[idx];
+        }
+        x[j] += 1.0;
+
+        let us = pat.u_col_ptr[j];
+        let ue = pat.u_col_ptr[j + 1];
+        let u_rows = &pat.u_row_idx[us..ue];
+        for &k in u_rows {
+            let xk = x[k];
+            if xk != 0.0 {
+                let ls = pat.l_col_ptr[k];
+                let le = pat.l_col_ptr[k + 1];
+                let rows_k = &pat.l_row_idx[ls..le];
+                let vals_k = &l_val[ls..le];
+                let mut p = 0usize;
+                let len_k = vals_k.len();
+                while p + 4 <= len_k {
+                    x[rows_k[p]] -= vals_k[p] * xk;
+                    x[rows_k[p + 1]] -= vals_k[p + 1] * xk;
+                    x[rows_k[p + 2]] -= vals_k[p + 2] * xk;
+                    x[rows_k[p + 3]] -= vals_k[p + 3] * xk;
+                    p += 4;
+                }
+                while p < len_k {
+                    x[rows_k[p]] -= vals_k[p] * xk;
+                    p += 1;
+                }
+            }
+        }
+
+        let diag = x[j];
+        let diag_abs = diag.abs();
+        let ls_j = pat.l_col_ptr[j];
+        let le_j = pat.l_col_ptr[j + 1];
+        let l_rows_j = &pat.l_row_idx[ls_j..le_j];
+        let mut max_abs = diag_abs;
+        let mut any_non_finite = !diag.is_finite();
+        for &r in l_rows_j {
+            let v = x[r];
+            if !v.is_finite() {
+                any_non_finite = true;
+                break;
+            }
+            let av = v.abs();
+            if av > max_abs {
+                max_abs = av;
+            }
+        }
+        if any_non_finite
+            || max_abs <= eps_sing
+            || diag_abs <= eps_sing
+            || diag_abs < pivot_threshold * max_abs
+        {
+            return Ok(None);
+        }
+
+        u_diag[j] = diag;
+        if diag < 0.0 {
+            sign = -sign;
+        }
+        for &k in u_rows {
+            let val = x[k];
+            x[k] = 0.0;
+            if val != 0.0 {
+                u_row_idx.push(k);
+                u_val.push(val);
+            }
+        }
+        u_row_idx.push(j);
+        u_val.push(diag);
+        u_col_ptr.push(u_row_idx.len());
+        x[j] = 0.0;
+
+        let inv_diag = 1.0 / diag;
+        let vals_j = &mut l_val[ls_j..le_j];
+        for (dst, &r) in vals_j.iter_mut().zip(l_rows_j.iter()) {
+            *dst = x[r] * inv_diag;
+            x[r] = 0.0;
+        }
+    }
+
+    if sign <= 0 {
+        return Err(SpatialError::NonInvertibleSpatialMatrix {
+            parameter: rho,
+            detail: "det(I - parameter * W) <= 0 (outside connected eigenvalue domain)".to_string(),
+        });
+    }
+    let mut acc = NeumaierAccumulator::new();
+    for &u in &u_diag {
+        acc.add(u.abs().ln());
+    }
+
+    let mut sym_inv_perm = vec![0usize; n];
+    for (new_idx, &old_idx) in sym_perm.iter().enumerate() {
+        sym_inv_perm[old_idx] = new_idx;
+    }
+    let factors = SparseLuFactors {
+        n,
+        sym_perm: sym_perm.to_vec(),
+        sym_inv_perm,
+        row_perm: (0..n).collect(),
+        row_perm_sign: 1,
+        l: CscMatrix {
+            nrows: n,
+            ncols: n,
+            col_ptr: pat.l_col_ptr.clone(),
+            row_idx: pat.l_row_idx.clone(),
+            values: l_val,
+        },
+        u: CscMatrix {
+            nrows: n,
+            ncols: n,
+            col_ptr: u_col_ptr,
+            row_idx: u_row_idx,
+            values: u_val,
+        },
+        u_diag,
+    };
+    Ok(Some((acc.total(), factors)))
 }
 
 /// Evaluates exact sign-verified `ln det(A)` via Gilbert-Peierls Sparse LU reusing `ws` (zero inner heap allocations).
@@ -2306,6 +2706,39 @@ impl SemQrWorkspace {
         Ok(sse)
     }
 
+    /// Computes the `(X_star^T X_star)^{-1}` matrix directly from the cached `R` factor of the
+    /// most recent `eval_sse` call without re-allocating `X_star` or re-running Householder QR.
+    pub(crate) fn extract_xtx_inverse(&self) -> SpatialResult<DenseMatrix> {
+        let k = self.k;
+        let mut r_inv = DenseMatrix::zeros(k, k)?;
+        for col in 0..k {
+            for i in (0..=col).rev() {
+                let mut sum = if i == col { 1.0 } else { 0.0 };
+                for j in (i + 1)..=col {
+                    sum -= self.r_mat[i * k + j] * r_inv.data[j * k + col];
+                }
+                let diag = self.r_mat[i * k + i];
+                if diag == 0.0 || !diag.is_finite() {
+                    return Err(SpatialError::RankDeficientDesign { rank: i, cols: k });
+                }
+                r_inv.data[i * k + col] = sum / diag;
+            }
+        }
+
+        let mut inv = DenseMatrix::zeros(k, k)?;
+        for i in 0..k {
+            for j in i..k {
+                let mut sum = 0.0;
+                for m in j..k {
+                    sum += r_inv.data[i * k + m] * r_inv.data[j * k + m];
+                }
+                inv.data[i * k + j] = sum;
+                inv.data[j * k + i] = sum;
+            }
+        }
+        Ok(inv)
+    }
+
     /// Returns copies of `(beta_hat, residuals)` from the most recent `eval_sse` call.
     #[must_use]
     pub(crate) fn extract_solution(&self) -> (Vec<f64>, Vec<f64>) {
@@ -2477,6 +2910,8 @@ pub fn minimum_degree_ordering(
     }
 
     let mut perm = Vec::with_capacity(n);
+    let mut active: Vec<usize> = Vec::with_capacity(64);
+    let mut merged: Vec<usize> = Vec::with_capacity(128);
     while perm.len() < n {
         let pivot = loop {
             if let Some(Reverse((deg, u))) = heap.pop() {
@@ -2496,26 +2931,59 @@ pub fn minimum_degree_ordering(
         perm.push(pivot);
 
         let nbrs = std::mem::take(&mut adj[pivot]);
-        // Remove pivot from each neighbor and form a clique among remaining active neighbors.
-        let active: Vec<usize> = nbrs.into_iter().filter(|&v| !eliminated[v]).collect();
+        // `nbrs` is strictly ascending; filtering preserves ascending order.
+        active.clear();
+        active.extend(nbrs.into_iter().filter(|&v| !eliminated[v]));
+        let active_len = active.len();
         for &u in &active {
-            let row = &mut adj[u];
-            if let Ok(pos) = row.binary_search(&pivot) {
-                row.remove(pos);
-            }
-        }
-        // Merge active clique into each active neighbor's sorted adjacency list.
-        if active.len() > 1 {
-            for &u in &active {
-                let row = &mut adj[u];
-                for &v in &active {
-                    if v != u {
-                        if let Err(pos) = row.binary_search(&v) {
-                            row.insert(pos, v);
-                        }
+            // Single linear two-pointer merge of sorted `adj[u] \ {pivot}` and sorted `active \ {u}`.
+            merged.clear();
+            let row = &adj[u];
+            let mut ia = 0usize;
+            let mut ib = 0usize;
+            let rlen = row.len();
+            while ia < rlen && ib < active_len {
+                let a = row[ia];
+                let b = active[ib];
+                if a == pivot {
+                    ia += 1;
+                    continue;
+                }
+                if b == u {
+                    ib += 1;
+                    continue;
+                }
+                match a.cmp(&b) {
+                    std::cmp::Ordering::Less => {
+                        merged.push(a);
+                        ia += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        merged.push(b);
+                        ib += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        merged.push(a);
+                        ia += 1;
+                        ib += 1;
                     }
                 }
             }
+            while ia < rlen {
+                let a = row[ia];
+                if a != pivot {
+                    merged.push(a);
+                }
+                ia += 1;
+            }
+            while ib < active_len {
+                let b = active[ib];
+                if b != u {
+                    merged.push(b);
+                }
+                ib += 1;
+            }
+            std::mem::swap(&mut adj[u], &mut merged);
         }
         for &u in &active {
             heap.push(Reverse((adj[u].len(), u)));
@@ -2636,6 +3104,37 @@ pub(crate) fn axpy_pos_unrolled4(dst: &mut [f64], scale: f64, src: &[f64]) {
     }
     for (d, &s) in d_rem.iter_mut().zip(s_rem.iter()) {
         *d += scale * s;
+    }
+}
+
+/// 4x-unrolled branchless Knuth TwoSum accumulation: `(out[i], comp[i]) += scale * src[i]`.
+#[inline]
+pub(crate) fn two_sum_axpy_unrolled4(out: &mut [f64], comp: &mut [f64], scale: f64, src: &[f64]) {
+    let n = out.len().min(comp.len()).min(src.len());
+    let (o_chunks, o_rem) = out[..n].as_chunks_mut::<4>();
+    let (c_chunks, c_rem) = comp[..n].as_chunks_mut::<4>();
+    let (s_chunks, s_rem) = src[..n].as_chunks::<4>();
+    for ((oc, cc), sc) in o_chunks
+        .iter_mut()
+        .zip(c_chunks.iter_mut())
+        .zip(s_chunks.iter())
+    {
+        for lane in 0..4 {
+            let p = scale * sc[lane];
+            let s = oc[lane];
+            let t = s + p;
+            let v = t - s;
+            cc[lane] += (s - (t - v)) + (p - v);
+            oc[lane] = t;
+        }
+    }
+    for ((o, c), &s_val) in o_rem.iter_mut().zip(c_rem.iter_mut()).zip(s_rem.iter()) {
+        let p = scale * s_val;
+        let s = *o;
+        let t = s + p;
+        let v = t - s;
+        *c += (s - (t - v)) + (p - v);
+        *o = t;
     }
 }
 

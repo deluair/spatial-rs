@@ -672,8 +672,16 @@ impl Xoshiro256PlusPlus {
             let mut ov_len = 0usize;
             for (r, slot) in out.iter_mut().enumerate() {
                 let u = r + table.draw_offset(self, r);
+                if r == 0 {
+                    if u != 0 && k > 1 {
+                        overrides[0] = (u, 0);
+                        ov_len = 1;
+                    }
+                    *slot = u;
+                    continue;
+                }
                 let val_u = small_override_get(&overrides[..ov_len], u).unwrap_or(u);
-                if u != r {
+                if u != r && r + 1 < k {
                     let val_r = small_override_get(&overrides[..ov_len], r).unwrap_or(r);
                     small_override_set8(&mut overrides, &mut ov_len, u, val_r);
                 }
@@ -725,8 +733,16 @@ impl Xoshiro256PlusPlus {
             let mut ov_len = 0usize;
             for (r, slot) in out.iter_mut().enumerate() {
                 let u = r + table.draw_offset(self, r);
+                if r == 0 {
+                    if u != 0 && k > 1 {
+                        overrides[0] = (u, 0);
+                        ov_len = 1;
+                    }
+                    *slot = if u >= exclude { u + 1 } else { u };
+                    continue;
+                }
                 let val_u = small_override_get(&overrides[..ov_len], u).unwrap_or(u);
-                if u != r {
+                if u != r && r + 1 < k {
                     let val_r = small_override_get(&overrides[..ov_len], r).unwrap_or(r);
                     small_override_set8(&mut overrides, &mut ov_len, u, val_r);
                 }

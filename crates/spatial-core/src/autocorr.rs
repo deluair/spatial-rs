@@ -4,6 +4,7 @@
 //! and Local Getis-Ord `G_i` / `G_i*` with deterministic `std::thread::scope` 9,999-permutation testing.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::{SpatialError, SpatialResult};
 use crate::linalg::{
@@ -839,7 +840,7 @@ pub fn local_moran(
         }
         let m = pcfg.permutations;
         let threads = resolve_threads(pcfg.threads, n);
-        let chunk_size = n.div_ceil(threads);
+        let tile_size = 32usize.min(n.div_ceil(threads)).max(1);
         let mut p_one = vec![1.0_f64; n];
         let mut p_two = vec![1.0_f64; n];
         let z_ref = &cd.z;
@@ -851,82 +852,85 @@ pub fn local_moran(
         let max_k = summary.max_neighbors;
         let sampler_table = BoundedSamplerTable::new(n - 1, max_k);
         let table_ref = &sampler_table;
+        let next_start = AtomicUsize::new(0);
+        let next_start_ref = &next_start;
 
         let mut thread_err: Option<SpatialError> = None;
+        let mut collected: Vec<Vec<(usize, f64, f64)>> = Vec::with_capacity(threads);
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(threads);
-            let mut one_chunks = p_one.chunks_mut(chunk_size);
-            let mut two_chunks = p_two.chunks_mut(chunk_size);
-            let mut chunk_idx = 0usize;
-            while let (Some(c_one), Some(c_two)) = (one_chunks.next(), two_chunks.next()) {
-                let start_i = chunk_idx * chunk_size;
-                chunk_idx += 1;
-                handles.push(s.spawn(move || -> SpatialResult<()> {
+            for _ in 0..threads {
+                handles.push(s.spawn(move || -> SpatialResult<Vec<(usize, f64, f64)>> {
                     let mut sampled = vec![0usize; max_k];
                     let mut scratch_map: HashMap<usize, usize> = if max_k > 32 {
                         HashMap::with_capacity(max_k)
                     } else {
                         HashMap::new()
                     };
-                    for offset in 0..c_one.len() {
-                        let i = start_i + offset;
-                        let start = row_ptr[i];
-                        let end = row_ptr[i + 1];
-                        let k_i = end - start;
-                        if k_i == 0 || cond_deg_ref[i] {
-                            c_one[offset] = 1.0;
-                            c_two[offset] = 1.0;
-                            continue;
+                    let mut local = Vec::with_capacity(n.div_ceil(threads) + tile_size);
+                    loop {
+                        let start_i = next_start_ref.fetch_add(tile_size, Ordering::Relaxed);
+                        if start_i >= n {
+                            break;
                         }
-                        let row_vals = &values[start..end];
-                        let scale_i = z_ref[i] / denom;
-                        let obs_i = local_i_ref[i];
-                        let mut rng = derive_task_rng(seed, i as u64);
-                        let mut c_ge = 0usize;
-                        let mut c_le = 0usize;
-                        let sample_slice = &mut sampled[..k_i];
-                        for _ in 0..m {
-                            rng.sample_indices_excluding_into_fast(
-                                table_ref,
-                                i,
-                                sample_slice,
-                                &mut scratch_map,
-                            );
-                            let mut s0 = 0.0_f64;
-                            let mut s1 = 0.0_f64;
-                            let mut s2 = 0.0_f64;
-                            let mut s3 = 0.0_f64;
-                            let mut r = 0usize;
-                            while r + 4 <= k_i {
-                                s0 += row_vals[r] * z_ref[sample_slice[r]];
-                                s1 += row_vals[r + 1] * z_ref[sample_slice[r + 1]];
-                                s2 += row_vals[r + 2] * z_ref[sample_slice[r + 2]];
-                                s3 += row_vals[r + 3] * z_ref[sample_slice[r + 3]];
-                                r += 4;
+                        let end_i = (start_i + tile_size).min(n);
+                        for i in start_i..end_i {
+                            let start = row_ptr[i];
+                            let end = row_ptr[i + 1];
+                            let k_i = end - start;
+                            if k_i == 0 || cond_deg_ref[i] {
+                                local.push((i, 1.0, 1.0));
+                                continue;
                             }
-                            let mut sim_lag = (s0 + s1) + (s2 + s3);
-                            while r < k_i {
-                                sim_lag += row_vals[r] * z_ref[sample_slice[r]];
-                                r += 1;
+                            let row_vals = &values[start..end];
+                            let scale_i = z_ref[i] / denom;
+                            let obs_i = local_i_ref[i];
+                            let mut rng = derive_task_rng(seed, i as u64);
+                            let mut c_ge = 0usize;
+                            let mut c_le = 0usize;
+                            let sample_slice = &mut sampled[..k_i];
+                            for _ in 0..m {
+                                rng.sample_indices_excluding_into_fast(
+                                    table_ref,
+                                    i,
+                                    sample_slice,
+                                    &mut scratch_map,
+                                );
+                                let mut s0 = 0.0_f64;
+                                let mut s1 = 0.0_f64;
+                                let mut s2 = 0.0_f64;
+                                let mut s3 = 0.0_f64;
+                                let mut r = 0usize;
+                                while r + 4 <= k_i {
+                                    s0 += row_vals[r] * z_ref[sample_slice[r]];
+                                    s1 += row_vals[r + 1] * z_ref[sample_slice[r + 1]];
+                                    s2 += row_vals[r + 2] * z_ref[sample_slice[r + 2]];
+                                    s3 += row_vals[r + 3] * z_ref[sample_slice[r + 3]];
+                                    r += 4;
+                                }
+                                let mut sim_lag = (s0 + s1) + (s2 + s3);
+                                while r < k_i {
+                                    sim_lag += row_vals[r] * z_ref[sample_slice[r]];
+                                    r += 1;
+                                }
+                                let sim_i = scale_i * sim_lag;
+                                if sim_i >= obs_i {
+                                    c_ge += 1;
+                                }
+                                if sim_i <= obs_i {
+                                    c_le += 1;
+                                }
                             }
-                            let sim_i = scale_i * sim_lag;
-                            if sim_i >= obs_i {
-                                c_ge += 1;
-                            }
-                            if sim_i <= obs_i {
-                                c_le += 1;
-                            }
+                            let po = ((c_ge.min(c_le) + 1) as f64) / ((m + 1) as f64);
+                            local.push((i, po, (2.0 * po).min(1.0)));
                         }
-                        let po = ((c_ge.min(c_le) + 1) as f64) / ((m + 1) as f64);
-                        c_one[offset] = po;
-                        c_two[offset] = (2.0 * po).min(1.0);
                     }
-                    Ok(())
+                    Ok(local)
                 }));
             }
             for h in handles {
                 match h.join() {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(local)) => collected.push(local),
                     Ok(Err(e)) => {
                         if thread_err.is_none() {
                             thread_err = Some(e);
@@ -946,6 +950,12 @@ pub fn local_moran(
         });
         if let Some(err) = thread_err {
             return Err(err);
+        }
+        for local in collected {
+            for (i, po, pt) in local {
+                p_one[i] = po;
+                p_two[i] = pt;
+            }
         }
         (Some(p_one), Some(p_two))
     } else {
@@ -1113,7 +1123,7 @@ pub fn getis_ord_g(
         }
         let m = pcfg.permutations;
         let threads = resolve_threads(pcfg.threads, n);
-        let chunk_size = n.div_ceil(threads);
+        let tile_size = 32usize.min(n.div_ceil(threads)).max(1);
         let mut p_one = vec![1.0_f64; n];
         let mut p_two = vec![1.0_f64; n];
         let z_ref = &cd.z;
@@ -1129,17 +1139,15 @@ pub fn getis_ord_g(
         let all_table = BoundedSamplerTable::new(n, max_k + 1);
         let excl_table_ref = &excl_table;
         let all_table_ref = &all_table;
+        let next_start = AtomicUsize::new(0);
+        let next_start_ref = &next_start;
 
         let mut thread_err: Option<SpatialError> = None;
+        let mut collected: Vec<Vec<(usize, f64, f64)>> = Vec::with_capacity(threads);
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(threads);
-            let mut one_chunks = p_one.chunks_mut(chunk_size);
-            let mut two_chunks = p_two.chunks_mut(chunk_size);
-            let mut chunk_idx = 0usize;
-            while let (Some(c_one), Some(c_two)) = (one_chunks.next(), two_chunks.next()) {
-                let start_i = chunk_idx * chunk_size;
-                chunk_idx += 1;
-                handles.push(s.spawn(move || -> SpatialResult<()> {
+            for _ in 0..threads {
+                handles.push(s.spawn(move || -> SpatialResult<Vec<(usize, f64, f64)>> {
                     let mut sampled = vec![0usize; max_k + 1];
                     let mut nbr_w = Vec::with_capacity(max_k);
                     let mut scratch_map: HashMap<usize, usize> = if max_k + 1 > 32 {
@@ -1147,67 +1155,107 @@ pub fn getis_ord_g(
                     } else {
                         HashMap::new()
                     };
-                    for offset in 0..c_one.len() {
-                        let i = start_i + offset;
-                        if !valid_ref[i] {
-                            c_one[offset] = 1.0;
-                            c_two[offset] = 1.0;
-                            continue;
+                    let mut local = Vec::with_capacity(n.div_ceil(threads) + tile_size);
+                    loop {
+                        let start_i = next_start_ref.fetch_add(tile_size, Ordering::Relaxed);
+                        if start_i >= n {
+                            break;
                         }
-                        let start = row_ptr[i];
-                        let end = row_ptr[i + 1];
-                        let k_i = end - start;
-                        let row_vals = &values[start..end];
-                        let obs_num = obs_num_ref[i];
-                        let mut rng = derive_task_rng(seed, i as u64);
-                        let mut c_ge = 0usize;
-                        let mut c_le = 0usize;
+                        let end_i = (start_i + tile_size).min(n);
+                        for i in start_i..end_i {
+                            if !valid_ref[i] {
+                                local.push((i, 1.0, 1.0));
+                                continue;
+                            }
+                            let start = row_ptr[i];
+                            let end = row_ptr[i + 1];
+                            let k_i = end - start;
+                            let row_vals = &values[start..end];
+                            let obs_num = obs_num_ref[i];
+                            let mut rng = derive_task_rng(seed, i as u64);
+                            let mut c_ge = 0usize;
+                            let mut c_le = 0usize;
 
-                        if star {
-                            let self_w = fill_star_row_weights(row_vals, self_policy, &mut nbr_w);
-                            let is_binary_self =
-                                matches!(self_policy, SelfWeightPolicy::BinarySelfInclude);
-                            match perm_mode {
-                                GetisOrdPermMode::ConditionalFixSelf => {
-                                    let self_term = self_w * z_ref[i];
-                                    let sample_slice = &mut sampled[..k_i];
-                                    if is_binary_self {
-                                        for _ in 0..m {
-                                            rng.sample_indices_excluding_into_fast(
-                                                excl_table_ref,
-                                                i,
-                                                sample_slice,
-                                                &mut scratch_map,
-                                            );
-                                            let mut s0 = 0.0_f64;
-                                            let mut s1 = 0.0_f64;
-                                            let mut s2 = 0.0_f64;
-                                            let mut s3 = 0.0_f64;
-                                            let mut r = 0usize;
-                                            while r + 4 <= k_i {
-                                                s0 += z_ref[sample_slice[r]];
-                                                s1 += z_ref[sample_slice[r + 1]];
-                                                s2 += z_ref[sample_slice[r + 2]];
-                                                s3 += z_ref[sample_slice[r + 3]];
-                                                r += 4;
+                            if star {
+                                let self_w =
+                                    fill_star_row_weights(row_vals, self_policy, &mut nbr_w);
+                                let is_binary_self =
+                                    matches!(self_policy, SelfWeightPolicy::BinarySelfInclude);
+                                match perm_mode {
+                                    GetisOrdPermMode::ConditionalFixSelf => {
+                                        let self_term = self_w * z_ref[i];
+                                        let sample_slice = &mut sampled[..k_i];
+                                        if is_binary_self {
+                                            for _ in 0..m {
+                                                rng.sample_indices_excluding_into_fast(
+                                                    excl_table_ref,
+                                                    i,
+                                                    sample_slice,
+                                                    &mut scratch_map,
+                                                );
+                                                let mut s0 = 0.0_f64;
+                                                let mut s1 = 0.0_f64;
+                                                let mut s2 = 0.0_f64;
+                                                let mut s3 = 0.0_f64;
+                                                let mut r = 0usize;
+                                                while r + 4 <= k_i {
+                                                    s0 += z_ref[sample_slice[r]];
+                                                    s1 += z_ref[sample_slice[r + 1]];
+                                                    s2 += z_ref[sample_slice[r + 2]];
+                                                    s3 += z_ref[sample_slice[r + 3]];
+                                                    r += 4;
+                                                }
+                                                let mut sim_num = self_term + (s0 + s1) + (s2 + s3);
+                                                while r < k_i {
+                                                    sim_num += z_ref[sample_slice[r]];
+                                                    r += 1;
+                                                }
+                                                if sim_num >= obs_num {
+                                                    c_ge += 1;
+                                                }
+                                                if sim_num <= obs_num {
+                                                    c_le += 1;
+                                                }
                                             }
-                                            let mut sim_num = self_term + (s0 + s1) + (s2 + s3);
-                                            while r < k_i {
-                                                sim_num += z_ref[sample_slice[r]];
-                                                r += 1;
-                                            }
-                                            if sim_num >= obs_num {
-                                                c_ge += 1;
-                                            }
-                                            if sim_num <= obs_num {
-                                                c_le += 1;
+                                        } else {
+                                            for _ in 0..m {
+                                                rng.sample_indices_excluding_into_fast(
+                                                    excl_table_ref,
+                                                    i,
+                                                    sample_slice,
+                                                    &mut scratch_map,
+                                                );
+                                                let mut s0 = 0.0_f64;
+                                                let mut s1 = 0.0_f64;
+                                                let mut s2 = 0.0_f64;
+                                                let mut s3 = 0.0_f64;
+                                                let mut r = 0usize;
+                                                while r + 4 <= k_i {
+                                                    s0 += nbr_w[r] * z_ref[sample_slice[r]];
+                                                    s1 += nbr_w[r + 1] * z_ref[sample_slice[r + 1]];
+                                                    s2 += nbr_w[r + 2] * z_ref[sample_slice[r + 2]];
+                                                    s3 += nbr_w[r + 3] * z_ref[sample_slice[r + 3]];
+                                                    r += 4;
+                                                }
+                                                let mut sim_num = self_term + (s0 + s1) + (s2 + s3);
+                                                while r < k_i {
+                                                    sim_num += nbr_w[r] * z_ref[sample_slice[r]];
+                                                    r += 1;
+                                                }
+                                                if sim_num >= obs_num {
+                                                    c_ge += 1;
+                                                }
+                                                if sim_num <= obs_num {
+                                                    c_le += 1;
+                                                }
                                             }
                                         }
-                                    } else {
+                                    }
+                                    GetisOrdPermMode::UnconditionalAll => {
+                                        let sample_slice = &mut sampled[..(k_i + 1)];
                                         for _ in 0..m {
-                                            rng.sample_indices_excluding_into_fast(
-                                                excl_table_ref,
-                                                i,
+                                            rng.sample_indices_into_fast(
+                                                all_table_ref,
                                                 sample_slice,
                                                 &mut scratch_map,
                                             );
@@ -1217,15 +1265,17 @@ pub fn getis_ord_g(
                                             let mut s3 = 0.0_f64;
                                             let mut r = 0usize;
                                             while r + 4 <= k_i {
-                                                s0 += nbr_w[r] * z_ref[sample_slice[r]];
-                                                s1 += nbr_w[r + 1] * z_ref[sample_slice[r + 1]];
-                                                s2 += nbr_w[r + 2] * z_ref[sample_slice[r + 2]];
-                                                s3 += nbr_w[r + 3] * z_ref[sample_slice[r + 3]];
+                                                s0 += nbr_w[r] * z_ref[sample_slice[r + 1]];
+                                                s1 += nbr_w[r + 1] * z_ref[sample_slice[r + 2]];
+                                                s2 += nbr_w[r + 2] * z_ref[sample_slice[r + 3]];
+                                                s3 += nbr_w[r + 3] * z_ref[sample_slice[r + 4]];
                                                 r += 4;
                                             }
-                                            let mut sim_num = self_term + (s0 + s1) + (s2 + s3);
+                                            let mut sim_num = self_w * z_ref[sample_slice[0]]
+                                                + (s0 + s1)
+                                                + (s2 + s3);
                                             while r < k_i {
-                                                sim_num += nbr_w[r] * z_ref[sample_slice[r]];
+                                                sim_num += nbr_w[r] * z_ref[sample_slice[r + 1]];
                                                 r += 1;
                                             }
                                             if sim_num >= obs_num {
@@ -1237,87 +1287,55 @@ pub fn getis_ord_g(
                                         }
                                     }
                                 }
-                                GetisOrdPermMode::UnconditionalAll => {
-                                    let sample_slice = &mut sampled[..(k_i + 1)];
-                                    for _ in 0..m {
-                                        rng.sample_indices_into_fast(
-                                            all_table_ref,
-                                            sample_slice,
-                                            &mut scratch_map,
-                                        );
-                                        let mut s0 = 0.0_f64;
-                                        let mut s1 = 0.0_f64;
-                                        let mut s2 = 0.0_f64;
-                                        let mut s3 = 0.0_f64;
-                                        let mut r = 0usize;
-                                        while r + 4 <= k_i {
-                                            s0 += nbr_w[r] * z_ref[sample_slice[r + 1]];
-                                            s1 += nbr_w[r + 1] * z_ref[sample_slice[r + 2]];
-                                            s2 += nbr_w[r + 2] * z_ref[sample_slice[r + 3]];
-                                            s3 += nbr_w[r + 3] * z_ref[sample_slice[r + 4]];
-                                            r += 4;
-                                        }
-                                        let mut sim_num =
-                                            self_w * z_ref[sample_slice[0]] + (s0 + s1) + (s2 + s3);
-                                        while r < k_i {
-                                            sim_num += nbr_w[r] * z_ref[sample_slice[r + 1]];
-                                            r += 1;
-                                        }
-                                        if sim_num >= obs_num {
-                                            c_ge += 1;
-                                        }
-                                        if sim_num <= obs_num {
-                                            c_le += 1;
-                                        }
+                            } else {
+                                let z_shift = z_ref[i] / (n_f - 1.0);
+                                let sample_slice = &mut sampled[..k_i];
+                                for _ in 0..m {
+                                    rng.sample_indices_excluding_into_fast(
+                                        excl_table_ref,
+                                        i,
+                                        sample_slice,
+                                        &mut scratch_map,
+                                    );
+                                    let mut s0 = 0.0_f64;
+                                    let mut s1 = 0.0_f64;
+                                    let mut s2 = 0.0_f64;
+                                    let mut s3 = 0.0_f64;
+                                    let mut r = 0usize;
+                                    while r + 4 <= k_i {
+                                        s0 += row_vals[r] * (z_ref[sample_slice[r]] + z_shift);
+                                        s1 += row_vals[r + 1]
+                                            * (z_ref[sample_slice[r + 1]] + z_shift);
+                                        s2 += row_vals[r + 2]
+                                            * (z_ref[sample_slice[r + 2]] + z_shift);
+                                        s3 += row_vals[r + 3]
+                                            * (z_ref[sample_slice[r + 3]] + z_shift);
+                                        r += 4;
+                                    }
+                                    let mut sim_num = (s0 + s1) + (s2 + s3);
+                                    while r < k_i {
+                                        sim_num += row_vals[r] * (z_ref[sample_slice[r]] + z_shift);
+                                        r += 1;
+                                    }
+                                    if sim_num >= obs_num {
+                                        c_ge += 1;
+                                    }
+                                    if sim_num <= obs_num {
+                                        c_le += 1;
                                     }
                                 }
                             }
-                        } else {
-                            let z_shift = z_ref[i] / (n_f - 1.0);
-                            let sample_slice = &mut sampled[..k_i];
-                            for _ in 0..m {
-                                rng.sample_indices_excluding_into_fast(
-                                    excl_table_ref,
-                                    i,
-                                    sample_slice,
-                                    &mut scratch_map,
-                                );
-                                let mut s0 = 0.0_f64;
-                                let mut s1 = 0.0_f64;
-                                let mut s2 = 0.0_f64;
-                                let mut s3 = 0.0_f64;
-                                let mut r = 0usize;
-                                while r + 4 <= k_i {
-                                    s0 += row_vals[r] * (z_ref[sample_slice[r]] + z_shift);
-                                    s1 += row_vals[r + 1] * (z_ref[sample_slice[r + 1]] + z_shift);
-                                    s2 += row_vals[r + 2] * (z_ref[sample_slice[r + 2]] + z_shift);
-                                    s3 += row_vals[r + 3] * (z_ref[sample_slice[r + 3]] + z_shift);
-                                    r += 4;
-                                }
-                                let mut sim_num = (s0 + s1) + (s2 + s3);
-                                while r < k_i {
-                                    sim_num += row_vals[r] * (z_ref[sample_slice[r]] + z_shift);
-                                    r += 1;
-                                }
-                                if sim_num >= obs_num {
-                                    c_ge += 1;
-                                }
-                                if sim_num <= obs_num {
-                                    c_le += 1;
-                                }
-                            }
-                        }
 
-                        let po = ((c_ge.min(c_le) + 1) as f64) / ((m + 1) as f64);
-                        c_one[offset] = po;
-                        c_two[offset] = (2.0 * po).min(1.0);
+                            let po = ((c_ge.min(c_le) + 1) as f64) / ((m + 1) as f64);
+                            local.push((i, po, (2.0 * po).min(1.0)));
+                        }
                     }
-                    Ok(())
+                    Ok(local)
                 }));
             }
             for h in handles {
                 match h.join() {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(local)) => collected.push(local),
                     Ok(Err(e)) => {
                         if thread_err.is_none() {
                             thread_err = Some(e);
@@ -1337,6 +1355,12 @@ pub fn getis_ord_g(
         });
         if let Some(err) = thread_err {
             return Err(err);
+        }
+        for local in collected {
+            for (i, po, pt) in local {
+                p_one[i] = po;
+                p_two[i] = pt;
+            }
         }
         (Some(p_one), Some(p_two))
     } else {
@@ -1525,12 +1549,14 @@ pub fn moran_i_ols_residuals(
     let mut b_flat = vec![0.0_f64; k * n];
     let mut e_col = vec![0.0_f64; n];
     let mut w_qc = vec![0.0_f64; n];
+    let mut wt_qc = vec![0.0_f64; n];
+    let mut wt_comp = vec![0.0_f64; n];
     for c in 0..k {
         e_col[c] = 1.0;
         let qc = qr.apply_q(&e_col)?;
         e_col[c] = 0.0;
         w.spmv_into(&qc, &mut w_qc)?;
-        let wt_qc = w.spmv_transpose(&qc)?;
+        w.spmv_transpose_into(&qc, &mut wt_qc, &mut wt_comp)?;
         q_flat[c * n..(c + 1) * n].copy_from_slice(&qc);
         let b_col = &mut b_flat[c * n..(c + 1) * n];
         for i in 0..n {

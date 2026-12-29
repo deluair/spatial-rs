@@ -4,11 +4,14 @@
 //! parallel grid interpolation with exact LU polishing, exact Ord (1975) symmetric eigenvalues,
 //! and Barry & Pace (1999) Monte Carlo Hutchinson power-series traces.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::autocorr::resolve_threads;
 use crate::error::{SpatialError, SpatialResult};
 use crate::linalg::{
-    kahan_dot, minimum_degree_ordering, reverse_cuthill_mckee, sparse_lu_log_det_with_workspace,
-    CscMatrix, NeumaierAccumulator, SparseLuFactors, SparseLuWorkspace,
+    kahan_dot, minimum_degree_ordering, reverse_cuthill_mckee, sparse_lu_factorize_static_diag,
+    sparse_lu_log_det_static_diag, sparse_lu_log_det_with_workspace, CscMatrix,
+    NeumaierAccumulator, SparseLuFactors, SparseLuWorkspace, StaticDiagLuPattern,
 };
 use crate::rng::derive_task_rng;
 use crate::weights::{SpatialWeights, SpectralBounds};
@@ -78,7 +81,7 @@ impl Default for LogDetMethod {
         Self::PaceBarryGrid {
             knots: 41,
             spacing: GridNodeSpacing::ChebyshevLobatto,
-            ordering: FillOrdering::ReverseCuthillMckee,
+            ordering: FillOrdering::MinimumDegree,
             pivot_threshold: 0.1,
             polish_exact: true,
             threads: None,
@@ -231,6 +234,7 @@ struct ShiftedCscTemplate {
     row_idx: Vec<usize>,
     base_vals: Vec<f64>,
     diag_pos: Vec<usize>,
+    max_w_col_abs_sum: f64,
 }
 
 impl ShiftedCscTemplate {
@@ -241,12 +245,14 @@ impl ShiftedCscTemplate {
         let mut row_idx = Vec::with_capacity(nnz_out);
         let mut base_vals = Vec::with_capacity(nnz_out);
         let mut diag_pos = vec![0usize; n];
+        let mut max_w_col_abs_sum = 0.0_f64;
         col_ptr.push(0);
 
         for (j, dpos_slot) in diag_pos.iter_mut().enumerate() {
             let start = permuted_w.col_ptr[j];
             let end = permuted_w.col_ptr[j + 1];
             let mut diag_inserted = false;
+            let mut col_abs = 0.0_f64;
             for idx in start..end {
                 let r = permuted_w.row_idx[idx];
                 if !diag_inserted && r > j {
@@ -255,8 +261,13 @@ impl ShiftedCscTemplate {
                     base_vals.push(0.0);
                     diag_inserted = true;
                 }
+                let v = permuted_w.values[idx];
+                col_abs += v.abs();
                 row_idx.push(r);
-                base_vals.push(permuted_w.values[idx]);
+                base_vals.push(v);
+            }
+            if col_abs > max_w_col_abs_sum {
+                max_w_col_abs_sum = col_abs;
             }
             if !diag_inserted {
                 *dpos_slot = row_idx.len();
@@ -272,6 +283,7 @@ impl ShiftedCscTemplate {
             row_idx,
             base_vals,
             diag_pos,
+            max_w_col_abs_sum,
         }
     }
 
@@ -309,6 +321,7 @@ pub struct LogDetEngine {
     sym_perm: Vec<usize>,
     permuted_w_csc: Option<CscMatrix>,
     shifted_template: ShiftedCscTemplate,
+    static_diag_pat: Option<StaticDiagLuPattern>,
     spline: Option<CubicSpline1D>,
     spline_subtract_left_pole: bool,
     spline_subtract_right_pole: bool,
@@ -383,6 +396,15 @@ impl LogDetEngine {
         };
         let permuted_w_csc = w.to_permuted_csc(&sym_perm)?;
         let shifted_template = ShiftedCscTemplate::from_permuted_w(&permuted_w_csc);
+        let static_diag_pat = if matches!(
+            method,
+            LogDetMethod::SparseLu { .. } | LogDetMethod::PaceBarryGrid { .. }
+        ) {
+            const MAX_STATIC_LU_NNZ: usize = 4_000_000;
+            StaticDiagLuPattern::build_from_permuted_w(&permuted_w_csc, MAX_STATIC_LU_NNZ)
+        } else {
+            None
+        };
 
         let mut spline = None;
         let mut spline_subtract_left_pole = false;
@@ -432,27 +454,48 @@ impl LogDetEngine {
 
                 let mut ys = vec![0.0_f64; knots];
                 let num_threads = resolve_threads(threads, knots);
-                let chunk_size = knots.div_ceil(num_threads);
                 let tmpl_ref = &shifted_template;
+                let w_csc_ref = &permuted_w_csc;
+                let static_pat_ref = static_diag_pat.as_ref();
+                let xs_ref = &xs;
                 let base_nnz = tmpl_ref.nnz();
+                let next_knot = AtomicUsize::new(0);
+                let next_knot_ref = &next_knot;
 
                 let mut thread_err: Option<SpatialError> = None;
+                let mut collected: Vec<Vec<(usize, f64)>> = Vec::with_capacity(num_threads);
                 std::thread::scope(|s| {
                     let mut handles = Vec::with_capacity(num_threads);
-                    for (chunk_idx, y_chunk) in ys.chunks_mut(chunk_size).enumerate() {
-                        let start_k = chunk_idx * chunk_size;
-                        let x_slice = &xs[start_k..(start_k + y_chunk.len())];
-                        handles.push(s.spawn(move || -> SpatialResult<()> {
+                    for _ in 0..num_threads {
+                        handles.push(s.spawn(move || -> SpatialResult<Vec<(usize, f64)>> {
                             let mut ws = SparseLuWorkspace::new(n, base_nnz);
                             let mut vals_buf = vec![0.0_f64; base_nnz];
-                            for (offset, slot) in y_chunk.iter_mut().enumerate() {
-                                let rho = x_slice[offset];
+                            let mut local = Vec::with_capacity(knots.div_ceil(num_threads) + 2);
+                            loop {
+                                let m = next_knot_ref.fetch_add(1, Ordering::Relaxed);
+                                if m >= knots {
+                                    break;
+                                }
+                                let rho = xs_ref[m];
                                 if rho == 0.0 {
-                                    *slot = 0.0;
+                                    local.push((m, 0.0));
                                     continue;
                                 }
+                                if let Some(pat) = static_pat_ref {
+                                    if let Some(ld) = sparse_lu_log_det_static_diag(
+                                        w_csc_ref,
+                                        tmpl_ref.max_w_col_abs_sum,
+                                        pat,
+                                        pivot_threshold,
+                                        rho,
+                                        &mut ws,
+                                    )? {
+                                        local.push((m, ld));
+                                        continue;
+                                    }
+                                }
                                 tmpl_ref.fill_values(rho, &mut vals_buf);
-                                *slot = sparse_lu_log_det_with_workspace(
+                                let ld = sparse_lu_log_det_with_workspace(
                                     tmpl_ref.n,
                                     &tmpl_ref.col_ptr,
                                     &tmpl_ref.row_idx,
@@ -461,13 +504,14 @@ impl LogDetEngine {
                                     rho,
                                     &mut ws,
                                 )?;
+                                local.push((m, ld));
                             }
-                            Ok(())
+                            Ok(local)
                         }));
                     }
                     for h in handles {
                         match h.join() {
-                            Ok(Ok(())) => {}
+                            Ok(Ok(local)) => collected.push(local),
                             Ok(Err(e)) => {
                                 if thread_err.is_none() {
                                     thread_err = Some(e);
@@ -487,6 +531,11 @@ impl LogDetEngine {
                 });
                 if let Some(err) = thread_err {
                     return Err(err);
+                }
+                for local in collected {
+                    for (m, val) in local {
+                        ys[m] = val;
+                    }
                 }
 
                 // Subtract known logarithmic boundary singularities before fitting the cubic spline
@@ -545,6 +594,7 @@ impl LogDetEngine {
             sym_perm,
             permuted_w_csc: Some(permuted_w_csc),
             shifted_template,
+            static_diag_pat,
             spline,
             spline_subtract_left_pole,
             spline_subtract_right_pole,
@@ -765,6 +815,18 @@ impl LogDetEngine {
             }
             return Ok(acc.total());
         }
+        if let (Some(ref pat), Some(ref w_csc)) = (&self.static_diag_pat, &self.permuted_w_csc) {
+            if let Some(ld) = sparse_lu_log_det_static_diag(
+                w_csc,
+                self.shifted_template.max_w_col_abs_sum,
+                pat,
+                self.pivot_threshold(),
+                parameter,
+                ws,
+            )? {
+                return Ok(ld);
+            }
+        }
         self.shifted_template.fill_values(parameter, vals_buf);
         sparse_lu_log_det_with_workspace(
             self.shifted_template.n,
@@ -808,6 +870,18 @@ impl LogDetEngine {
                 name: "permuted_w_csc",
                 detail: "LogDetEngine missing permuted CSC matrix".to_string(),
             })?;
+        if let Some(ref pat) = self.static_diag_pat {
+            if let Some(res) = sparse_lu_factorize_static_diag(
+                w_csc,
+                self.shifted_template.max_w_col_abs_sum,
+                pat,
+                &self.sym_perm,
+                self.pivot_threshold(),
+                parameter,
+            )? {
+                return Ok(res);
+            }
+        }
         let a_csc = build_shifted_csc(w_csc, parameter);
         let lu = SparseLuFactors::factorize(&a_csc, self.sym_perm.clone(), self.pivot_threshold())?;
         let log_det = lu.log_det_positive(parameter)?;

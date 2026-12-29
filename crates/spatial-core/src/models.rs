@@ -538,23 +538,91 @@ pub fn fit_sem_mle(
     if let LogDetMethod::PaceBarryGrid {
         knots,
         polish_exact: true,
+        threads,
         ..
     } = config.logdet_method
     {
         let half_step = (1.6 * (hi - lo) / (knots.saturating_sub(1).max(2) as f64)).max(2e-3);
-        let p_lo = (lambda_hat - half_step).max(lo);
-        let p_hi = (lambda_hat + half_step).min(hi);
-        if p_lo < p_hi {
-            let unpolished_exact = {
-                let ld0 = engine.eval_exact_scalar_with_workspace(
-                    lambda_hat,
-                    &mut lu_ws,
-                    &mut lu_vals,
-                )?;
+        let tight_d = (0.04 * half_step).max(1e-4).min(0.25 * half_step);
+        let t_lo = (lambda_hat - tight_d).max(lo);
+        let t_hi = (lambda_hat + tight_d).min(hi);
+
+        let num_threads = resolve_threads(threads, 3);
+        let mut pts = [t_lo, lambda_hat, t_hi];
+        let mut vals = [f64::INFINITY; 3];
+        if num_threads >= 3 && t_lo < lambda_hat && lambda_hat < t_hi {
+            let mut thread_err: Option<SpatialError> = None;
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(3);
+                for (idx, val_slot) in vals.iter_mut().enumerate() {
+                    let lam_pt = pts[idx];
+                    let eng_ref = &engine;
+                    let xl_ref = &xl_cols_flat;
+                    let xc_ref = &x_cols_flat;
+                    let yl_ref = &y_l;
+                    handles.push(s.spawn(move || -> SpatialResult<()> {
+                        let (mut ws_l, mut vb_l) = eng_ref.new_sparse_lu_workspace();
+                        let mut qr_l = SemQrWorkspace::new(n, k);
+                        let ld = eng_ref
+                            .eval_exact_scalar_with_workspace(lam_pt, &mut ws_l, &mut vb_l)?;
+                        let sse = qr_l.eval_sse(y, yl_ref, xc_ref, xl_ref, lam_pt)?;
+                        *val_slot = 0.5 * n_f * (sse * inv_ols_sse).ln() - ld;
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    match h.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if thread_err.is_none() {
+                                thread_err = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if thread_err.is_none() {
+                                thread_err = Some(SpatialError::InvalidParameter {
+                                    name: "threads",
+                                    detail: "worker thread panicked during SEM polish bracket"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(err) = thread_err {
+                return Err(err);
+            }
+            logdet_evals += 3;
+        } else {
+            pts = [t_lo, lambda_hat, t_hi];
+            for idx in 0..3 {
+                let ld =
+                    engine.eval_exact_scalar_with_workspace(pts[idx], &mut lu_ws, &mut lu_vals)?;
                 logdet_evals += 1;
-                let sse0 = sem_ws.eval_sse(y, &y_l, &x_cols_flat, &xl_cols_flat, lambda_hat)?;
-                0.5 * n_f * (sse0 * inv_ols_sse).ln() - ld0
+                let sse = sem_ws.eval_sse(y, &y_l, &x_cols_flat, &xl_cols_flat, pts[idx])?;
+                vals[idx] = 0.5 * n_f * (sse * inv_ols_sse).ln() - ld;
+            }
+        }
+
+        let (best_pt, best_val) = if vals[0] <= vals[1] && vals[0] <= vals[2] {
+            (pts[0], vals[0])
+        } else if vals[2] <= vals[1] {
+            (pts[2], vals[2])
+        } else {
+            (pts[1], vals[1])
+        };
+
+        let (p_lo, p_hi) =
+            if t_lo < lambda_hat && lambda_hat < t_hi && vals[1] <= vals[0] && vals[1] <= vals[2] {
+                (t_lo, t_hi)
+            } else {
+                (
+                    (lambda_hat - half_step).max(lo),
+                    (lambda_hat + half_step).min(hi),
+                )
             };
+        if p_lo < p_hi {
             let polish = brent_minimize(
                 |lambda| {
                     let ld = engine.eval_exact_scalar_with_workspace(
@@ -570,10 +638,14 @@ pub fn fit_sem_mle(
                 p_hi,
                 &config.brent,
             )?;
-            if polish.f_min <= unpolished_exact {
+            if polish.f_min <= best_val {
                 lambda_hat = polish.x_min;
+            } else {
+                lambda_hat = best_pt;
             }
             total_iters += polish.iterations;
+        } else {
+            lambda_hat = best_pt;
         }
     }
 
@@ -682,12 +754,6 @@ pub fn fit_sem_mle(
 
     let sse = sem_ws.eval_sse(y, &y_l, &x_cols_flat, &xl_cols_flat, lambda_hat)?;
     let (beta_hat, residuals) = sem_ws.extract_solution();
-    let mut xs_data = Vec::with_capacity(n * k);
-    for idx in 0..(n * k) {
-        xs_data.push(x_slice[idx] - lambda_hat * xl_slice[idx]);
-    }
-    let x_star = DenseMatrix::from_vec(n, k, xs_data)?;
-    let qr_star = QrDecomposition::compute(&x_star)?;
     let sigma2_ml = sse / n_f;
     let sigma2_dof = sse / ((n - k) as f64);
 
@@ -733,7 +799,7 @@ pub fn fit_sem_mle(
                     context: "SEM Fisher Information (lambda/sigma2 block)",
                 });
             }
-            let xtx_inv = qr_star.xtx_inverse()?;
+            let xtx_inv = sem_ws.extract_xtx_inverse()?;
             let dim = k + 2;
             let mut info_inv = DenseMatrix::zeros(dim, dim)?;
             for i in 0..k {
@@ -750,6 +816,11 @@ pub fn fit_sem_mle(
             info_inv.set(k + 1, k, cov_lam_sig2)?;
 
             if config.covariance == CovarianceMethod::QmleSandwich {
+                let mut xs_data = Vec::with_capacity(n * k);
+                for idx in 0..(n * k) {
+                    xs_data.push(x_slice[idx] - lambda_hat * xl_slice[idx]);
+                }
+                let x_star = DenseMatrix::from_vec(n, k, xs_data)?;
                 let mut info = DenseMatrix::zeros(dim, dim)?;
                 let xst_xs = x_star.gram()?;
                 let inv_s2 = 1.0 / sigma2_ml;
@@ -1012,24 +1083,88 @@ fn fit_sar_or_sdm_internal(
     let mut rho_hat = brent_res.x_min;
     let mut total_iters = brent_res.iterations;
 
-    // Exact Sparse LU polish pass after Pace-Barry spline search (zero inner allocations).
+    // Exact Sparse LU polish pass after Pace-Barry spline search (tight parallel bracket + zero inner allocations).
     if let LogDetMethod::PaceBarryGrid {
         knots,
         polish_exact: true,
+        threads,
         ..
     } = config.logdet_method
     {
         let half_step = (1.6 * (hi - lo) / (knots.saturating_sub(1).max(2) as f64)).max(2e-3);
-        let p_lo = (rho_hat - half_step).max(lo);
-        let p_hi = (rho_hat + half_step).min(hi);
-        if p_lo < p_hi {
-            let unpolished_exact = {
-                let ld0 =
-                    engine.eval_exact_scalar_with_workspace(rho_hat, &mut lu_ws, &mut lu_vals)?;
+        let tight_d = (0.04 * half_step).max(1e-4).min(0.25 * half_step);
+        let t_lo = (rho_hat - tight_d).max(lo);
+        let t_hi = (rho_hat + tight_d).min(hi);
+
+        let num_threads = resolve_threads(threads, 3);
+        let pts = [t_lo, rho_hat, t_hi];
+        let mut vals = [f64::INFINITY; 3];
+        if num_threads >= 3 && t_lo < rho_hat && rho_hat < t_hi {
+            let mut thread_err: Option<SpatialError> = None;
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(3);
+                for (idx, val_slot) in vals.iter_mut().enumerate() {
+                    let rho_pt = pts[idx];
+                    let eng_ref = &engine;
+                    let sse_fn = &sse_of_rho;
+                    handles.push(s.spawn(move || -> SpatialResult<()> {
+                        let (mut ws_l, mut vb_l) = eng_ref.new_sparse_lu_workspace();
+                        let ld = eng_ref
+                            .eval_exact_scalar_with_workspace(rho_pt, &mut ws_l, &mut vb_l)?;
+                        let sse = sse_fn(rho_pt)?;
+                        *val_slot = 0.5 * n_f * (sse * inv_e00).ln() - ld;
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    match h.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if thread_err.is_none() {
+                                thread_err = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if thread_err.is_none() {
+                                thread_err = Some(SpatialError::InvalidParameter {
+                                    name: "threads",
+                                    detail: "worker thread panicked during SAR/SDM polish bracket"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(err) = thread_err {
+                return Err(err);
+            }
+            logdet_evals += 3;
+        } else {
+            for idx in 0..3 {
+                let ld =
+                    engine.eval_exact_scalar_with_workspace(pts[idx], &mut lu_ws, &mut lu_vals)?;
                 logdet_evals += 1;
-                let sse0 = sse_of_rho(rho_hat)?;
-                0.5 * n_f * (sse0 * inv_e00).ln() - ld0
+                let sse = sse_of_rho(pts[idx])?;
+                vals[idx] = 0.5 * n_f * (sse * inv_e00).ln() - ld;
+            }
+        }
+
+        let (best_pt, best_val) = if vals[0] <= vals[1] && vals[0] <= vals[2] {
+            (pts[0], vals[0])
+        } else if vals[2] <= vals[1] {
+            (pts[2], vals[2])
+        } else {
+            (pts[1], vals[1])
+        };
+
+        let (p_lo, p_hi) =
+            if t_lo < rho_hat && rho_hat < t_hi && vals[1] <= vals[0] && vals[1] <= vals[2] {
+                (t_lo, t_hi)
+            } else {
+                ((rho_hat - half_step).max(lo), (rho_hat + half_step).min(hi))
             };
+        if p_lo < p_hi {
             let polish = brent_minimize(
                 |rho| {
                     let ld =
@@ -1042,10 +1177,14 @@ fn fit_sar_or_sdm_internal(
                 p_hi,
                 &config.brent,
             )?;
-            if polish.f_min <= unpolished_exact {
+            if polish.f_min <= best_val {
                 rho_hat = polish.x_min;
+            } else {
+                rho_hat = best_pt;
             }
             total_iters += polish.iterations;
+        } else {
+            rho_hat = best_pt;
         }
     }
 
@@ -1408,14 +1547,13 @@ fn compute_g_traces(
                 }
             }
 
-            // General exact parallel 8-wide SIMD batched trace evaluation with zero inner allocations:
-            // col j of G is g_j = W A^{-1} e_j; row j of G is r_j = A^{-T} (row_j(W))^T.
-            // tr(G) = sum_j g_j[j], tr(G^T G) = sum_j ||g_j||_2^2, tr(G^2) = sum_j g_j^T r_j.
+            // General exact parallel 8-wide SIMD batched trace evaluation grouped by pivot order `k`
+            // so forward `L` solves start directly at `start_k` (~50% fewer FLOPs on average).
             let need_row_solve = exact_eigs.is_none();
             let num_threads = resolve_threads(threads, n.div_ceil(8));
             let blocks_per_thread = n.div_ceil(8).div_ceil(num_threads);
             let chunk_size = (blocks_per_thread * 8).max(8);
-            let mut per_col = vec![(0.0_f64, 0.0_f64, 0.0_f64); n];
+            let mut per_col = vec![(0usize, 0.0_f64, 0.0_f64, 0.0_f64); n];
             let w_row_ptr = w.row_ptr();
             let w_col_idx = w.col_idx();
             let w_values = w.values();
@@ -1424,7 +1562,7 @@ fn compute_g_traces(
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(num_threads);
                 for (chunk_idx, chunk) in per_col.chunks_mut(chunk_size).enumerate() {
-                    let start_j = chunk_idx * chunk_size;
+                    let start_k = chunk_idx * chunk_size;
                     handles.push(s.spawn(move || -> SpatialResult<()> {
                         let mut work = vec![[0.0_f64; 8]; n];
                         let mut z_block = vec![[0.0_f64; 8]; n];
@@ -1434,21 +1572,24 @@ fn compute_g_traces(
                         } else {
                             Vec::new()
                         };
+                        let mut old_cols = [0usize; 8];
 
                         let chunk_len = chunk.len();
                         let mut offset = 0usize;
                         while offset < chunk_len {
                             let count = (chunk_len - offset).min(8);
-                            let block_j = start_j + offset;
-                            lu.solve_unit_block8(block_j, count, &mut work, &mut z_block);
+                            let block_k = start_k + offset;
+                            for (lane, slot) in old_cols[..count].iter_mut().enumerate() {
+                                *slot = lu.sym_perm[lu.row_perm[block_k + lane]];
+                            }
+                            lu.solve_unit_pivot_block8(block_k, count, &mut work, &mut z_block);
                             w.spmv_block8(&z_block, &mut g_block);
                             if need_row_solve {
-                                lu.solve_transpose_csr_rows_block8(
+                                lu.solve_transpose_csr_row_list_block8(
                                     w_row_ptr,
                                     w_col_idx,
                                     w_values,
-                                    block_j,
-                                    count,
+                                    &old_cols[..count],
                                     &mut work,
                                     &mut r_block,
                                 );
@@ -1472,9 +1613,10 @@ fn compute_g_traces(
                             }
 
                             for lane in 0..count {
-                                let j = block_j + lane;
+                                let old_j = old_cols[lane];
                                 chunk[offset + lane] = (
-                                    g_block[j][lane],
+                                    old_j,
+                                    g_block[old_j][lane],
                                     g2_acc[lane].total(),
                                     norm_acc[lane].total(),
                                 );
@@ -1508,11 +1650,11 @@ fn compute_g_traces(
                 return Err(err);
             }
 
-            let mut diag_g = Vec::with_capacity(n);
+            let mut diag_g = vec![0.0_f64; n];
             let mut acc_gtg = NeumaierAccumulator::new();
             let mut acc_g2 = NeumaierAccumulator::new();
-            for &(d_jj, g2_jj, norm_sq) in &per_col {
-                diag_g.push(d_jj);
+            for &(old_j, d_jj, g2_jj, norm_sq) in &per_col {
+                diag_g[old_j] = d_jj;
                 acc_g2.add(g2_jj);
                 acc_gtg.add(norm_sq);
             }

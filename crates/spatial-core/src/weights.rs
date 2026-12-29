@@ -1111,7 +1111,8 @@ impl SpatialWeights {
         }
     }
 
-    /// Computes 8 sparse matrix-vector products `G_block = W * Z_block` in a single CSR traversal.
+    /// Computes 8 sparse matrix-vector products `G_block = W * Z_block` in a single CSR traversal
+    /// using branchless TwoSum compensation for strict IEEE-754 accuracy and auto-vectorization.
     pub(crate) fn spmv_block8(&self, z_block: &[[f64; 8]], g_block: &mut [[f64; 8]]) {
         for (i, g_slot) in g_block.iter_mut().enumerate().take(self.n) {
             let start = self.row_ptr[i];
@@ -1125,11 +1126,8 @@ impl SpatialWeights {
                     let prod = w_ij * z_row[lane];
                     let s = sum[lane];
                     let t = s + prod;
-                    if s.abs() >= prod.abs() {
-                        comp[lane] += (s - t) + prod;
-                    } else {
-                        comp[lane] += (prod - t) + s;
-                    }
+                    let v = t - s;
+                    comp[lane] += (s - (t - v)) + (prod - v);
                     sum[lane] = t;
                 }
             }
@@ -1137,6 +1135,24 @@ impl SpatialWeights {
                 sum[lane] += comp[lane];
             }
             *g_slot = sum;
+        }
+    }
+
+    /// Computes 8 uncompensated 4x-friendly fast SpMVs `next = W * cur` in a single CSR traversal.
+    pub(crate) fn spmv_fast_block8(&self, cur: &[[f64; 8]], next: &mut [[f64; 8]]) {
+        for (i, out_slot) in next.iter_mut().enumerate().take(self.n) {
+            let start = self.row_ptr[i];
+            let end = self.row_ptr[i + 1];
+            let cols = &self.col_idx[start..end];
+            let vals = &self.values[start..end];
+            let mut acc = [0.0_f64; 8];
+            for (&c, &w_ij) in cols.iter().zip(vals.iter()) {
+                let z_row = cur[c];
+                for lane in 0..8 {
+                    acc[lane] += w_ij * z_row[lane];
+                }
+            }
+            *out_slot = acc;
         }
     }
 
@@ -1179,22 +1195,30 @@ impl SpatialWeights {
         Ok(mat)
     }
 
-    /// Computes the transposed sparse matrix-vector product `W^T * x`.
-    pub fn spmv_transpose(&self, x: &[f64]) -> SpatialResult<Vec<f64>> {
-        if x.len() != self.n {
+    /// Computes the transposed sparse matrix-vector product `W^T * x` into reusable `out` and `comp` buffers.
+    pub(crate) fn spmv_transpose_into(
+        &self,
+        x: &[f64],
+        out: &mut [f64],
+        comp: &mut [f64],
+    ) -> SpatialResult<()> {
+        if x.len() != self.n || out.len() != self.n || comp.len() != self.n {
             return Err(SpatialError::DimensionMismatch {
-                expected: format!("vector length {}", self.n),
-                actual: format!("vector length {}", x.len()),
+                expected: format!("slices of length {}", self.n),
+                actual: format!("x={}, out={}, comp={}", x.len(), out.len(), comp.len()),
             });
         }
         if x.iter().any(|v| !v.is_finite()) {
             return Err(SpatialError::NonFiniteInput {
-                context: "SpatialWeights::spmv_transpose",
+                context: "SpatialWeights::spmv_transpose_into",
             });
         }
-        let mut out = vec![0.0_f64; self.n];
-        let mut comp = vec![0.0_f64; self.n];
+        out.fill(0.0);
+        comp.fill(0.0);
         for (i, &xi) in x.iter().enumerate().take(self.n) {
+            if xi == 0.0 {
+                continue;
+            }
             let start = self.row_ptr[i];
             let end = self.row_ptr[i + 1];
             for idx in start..end {
@@ -1202,17 +1226,22 @@ impl SpatialWeights {
                 let prod = self.values[idx] * xi;
                 let s = out[j];
                 let t = s + prod;
-                if s.abs() >= prod.abs() {
-                    comp[j] += (s - t) + prod;
-                } else {
-                    comp[j] += (prod - t) + s;
-                }
+                let v = t - s;
+                comp[j] += (s - (t - v)) + (prod - v);
                 out[j] = t;
             }
         }
         for j in 0..self.n {
             out[j] += comp[j];
         }
+        Ok(())
+    }
+
+    /// Computes the transposed sparse matrix-vector product `W^T * x`.
+    pub fn spmv_transpose(&self, x: &[f64]) -> SpatialResult<Vec<f64>> {
+        let mut out = vec![0.0_f64; self.n];
+        let mut comp = vec![0.0_f64; self.n];
+        self.spmv_transpose_into(x, &mut out, &mut comp)?;
         Ok(out)
     }
 

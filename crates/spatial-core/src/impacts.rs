@@ -1,10 +1,12 @@
 //! LeSage & Pace (2009) Monte Carlo direct, indirect, and total impact decomposition for SAR and SDM.
 
+use std::sync::OnceLock;
+
 use crate::autocorr::resolve_threads;
 use crate::error::{SpatialError, SpatialResult};
 use crate::linalg::{
-    kahan_dot, kahan_sum, normal_two_sided_p, CholeskyDecomposition, ComplexEigenvalue, DenseLu,
-    DenseMatrix, NeumaierAccumulator, WelfordStats,
+    kahan_sum, normal_two_sided_p, CholeskyDecomposition, ComplexEigenvalue, DenseLu, DenseMatrix,
+    NeumaierAccumulator, WelfordStats,
 };
 use crate::logdet::{FillOrdering, LogDetEngine, LogDetMethod};
 use crate::models::{SpatialMleResult, SpatialModelKind};
@@ -216,8 +218,10 @@ pub fn precompute_weight_traces(
         });
     }
 
-    let num_threads = resolve_threads(threads, probes);
-    let probes_per_chunk = probes.div_ceil(num_threads);
+    let n_blocks = probes.div_ceil(8);
+    let num_threads = resolve_threads(threads, n_blocks);
+    let blocks_per_chunk = n_blocks.div_ceil(num_threads);
+    let probes_per_chunk = blocks_per_chunk * 8;
     let mut probe_rows = vec![0.0_f64; probes * stride];
     let mut thread_err: Option<SpatialError> = None;
 
@@ -226,24 +230,43 @@ pub fn precompute_weight_traces(
         for (chunk_idx, chunk) in probe_rows.chunks_mut(probes_per_chunk * stride).enumerate() {
             let start_p = chunk_idx * probes_per_chunk;
             handles.push(s.spawn(move || -> SpatialResult<()> {
-                let mut v0 = vec![0.0_f64; n];
-                let mut cur = vec![0.0_f64; n];
-                let mut next = vec![0.0_f64; n];
+                let mut v0 = vec![[0.0_f64; 8]; n];
+                let mut cur = vec![[0.0_f64; 8]; n];
+                let mut next = vec![[0.0_f64; 8]; n];
                 let local_probes = chunk.len() / stride;
-                for offset in 0..local_probes {
-                    let mut rng = derive_task_rng(seed, (start_p + offset) as u64);
-                    for x in &mut v0 {
-                        *x = rng.next_rademacher();
-                    }
-                    cur.copy_from_slice(&v0);
-                    let row_out = &mut chunk[offset * stride..(offset + 1) * stride];
-                    for (m, slot) in row_out.iter_mut().enumerate().skip(1) {
-                        w.spmv_fast_into(&cur, &mut next);
-                        std::mem::swap(&mut cur, &mut next);
-                        if m >= 3 {
-                            *slot = kahan_dot(&v0, &cur);
+                let mut offset = 0usize;
+                while offset < local_probes {
+                    let count = (local_probes - offset).min(8);
+                    for lane in 0..count {
+                        let mut rng = derive_task_rng(seed, (start_p + offset + lane) as u64);
+                        for v_row in &mut v0 {
+                            v_row[lane] = rng.next_rademacher();
                         }
                     }
+                    if count < 8 {
+                        for v_row in &mut v0 {
+                            for v in &mut v_row[count..8] {
+                                *v = 0.0;
+                            }
+                        }
+                    }
+                    cur.copy_from_slice(&v0);
+                    for m in 1..=order {
+                        w.spmv_fast_block8(&cur, &mut next);
+                        std::mem::swap(&mut cur, &mut next);
+                        if m >= 3 {
+                            let mut acc = [NeumaierAccumulator::new(); 8];
+                            for (vr, cr) in v0.iter().zip(cur.iter()) {
+                                for lane in 0..count {
+                                    acc[lane].add(vr[lane] * cr[lane]);
+                                }
+                            }
+                            for lane in 0..count {
+                                chunk[(offset + lane) * stride + m] = acc[lane].total();
+                            }
+                        }
+                    }
+                    offset += count;
                 }
                 Ok(())
             }));
@@ -301,7 +324,8 @@ enum ImpactTraceEvaluator {
         traces: Vec<f64>,
         ones_series: Option<Vec<f64>>,
         safe_abs_rho: f64,
-        fallback_engine: LogDetEngine,
+        fallback_margin: f64,
+        fallback_engine: OnceLock<LogDetEngine>,
         w_ones: Vec<f64>,
         is_row_std_no_islands: bool,
     },
@@ -356,7 +380,7 @@ fn eval_exact_sparse_lu(
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(num_threads);
         for (chunk_idx, chunk) in diags.chunks_mut(chunk_size).enumerate() {
-            let start_j = chunk_idx * chunk_size;
+            let start_k = chunk_idx * chunk_size;
             let lu_ref = &lu;
             handles.push(s.spawn(move || -> SpatialResult<()> {
                 let mut work = vec![[0.0_f64; 8]; n];
@@ -365,16 +389,16 @@ fn eval_exact_sparse_lu(
                 let mut offset = 0usize;
                 while offset < chunk_len {
                     let count = (chunk_len - offset).min(8);
-                    let block_j = start_j + offset;
-                    lu_ref.solve_unit_block8(block_j, count, &mut work, &mut z_block);
+                    let block_k = start_k + offset;
+                    lu_ref.solve_unit_pivot_block8(block_k, count, &mut work, &mut z_block);
                     for lane in 0..count {
-                        let j = block_j + lane;
-                        let (cols, vals) = w.row(j)?;
+                        let old_j = lu_ref.sym_perm[lu_ref.row_perm[block_k + lane]];
+                        let (cols, vals) = w.row(old_j)?;
                         let mut wz_jj = NeumaierAccumulator::new();
                         for (&c, &val) in cols.iter().zip(vals.iter()) {
                             wz_jj.add(val * z_block[c][lane]);
                         }
-                        chunk[offset + lane] = (z_block[j][lane], wz_jj.total());
+                        chunk[offset + lane] = (z_block[old_j][lane], wz_jj.total());
                     }
                     offset += count;
                 }
@@ -498,13 +522,34 @@ impl ImpactTraceEvaluator {
                 traces,
                 ones_series,
                 safe_abs_rho,
+                fallback_margin,
                 fallback_engine,
                 w_ones,
                 is_row_std_no_islands,
             } => {
                 if rho.abs() >= *safe_abs_rho {
+                    let eng = if let Some(e) = fallback_engine.get() {
+                        e
+                    } else {
+                        let built = LogDetEngine::prepare(
+                            w,
+                            LogDetMethod::SparseLu {
+                                ordering: FillOrdering::MinimumDegree,
+                                pivot_threshold: 0.1,
+                            },
+                            *fallback_margin,
+                        )?;
+                        let _ = fallback_engine.set(built);
+                        fallback_engine
+                            .get()
+                            .ok_or_else(|| SpatialError::InvalidParameter {
+                                name: "fallback_engine",
+                                detail: "failed to initialize lazy Sparse LU fallback engine"
+                                    .to_string(),
+                            })?
+                    };
                     return eval_exact_sparse_lu(
-                        fallback_engine,
+                        eng,
                         w_ones,
                         *is_row_std_no_islands,
                         inner_threads,
@@ -740,7 +785,7 @@ pub fn compute_impacts(
                     let engine = LogDetEngine::prepare(
                         w,
                         LogDetMethod::SparseLu {
-                            ordering: FillOrdering::ReverseCuthillMckee,
+                            ordering: FillOrdering::MinimumDegree,
                             pivot_threshold: 0.1,
                         },
                         margin,
@@ -755,7 +800,7 @@ pub fn compute_impacts(
                 let engine = LogDetEngine::prepare(
                     w,
                     LogDetMethod::SparseLu {
-                        ordering: FillOrdering::ReverseCuthillMckee,
+                        ordering: FillOrdering::MinimumDegree,
                         pivot_threshold: 0.1,
                     },
                     margin,
@@ -794,19 +839,12 @@ pub fn compute_impacts(
             } else {
                 Some(precompute_ones_series(w, eff_order)?)
             };
-            let fallback_engine = LogDetEngine::prepare(
-                w,
-                LogDetMethod::SparseLu {
-                    ordering: FillOrdering::ReverseCuthillMckee,
-                    pivot_threshold: 0.1,
-                },
-                margin,
-            )?;
             ImpactTraceEvaluator::PowerSeries {
                 traces,
                 ones_series,
                 safe_abs_rho,
-                fallback_engine,
+                fallback_margin: margin,
+                fallback_engine: OnceLock::new(),
                 w_ones,
                 is_row_std_no_islands,
             }

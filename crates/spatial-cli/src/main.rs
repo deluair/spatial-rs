@@ -1024,14 +1024,14 @@ fn resolve_logdet_method(
 ) -> LogDetMethod {
     match choice {
         LogDetChoice::SparseLu => LogDetMethod::SparseLu {
-            ordering: FillOrdering::ReverseCuthillMckee,
+            ordering: FillOrdering::MinimumDegree,
             pivot_threshold: 0.1,
         },
         LogDetChoice::ExactEigen => LogDetMethod::ExactEigen,
         LogDetChoice::PaceBarry => LogDetMethod::PaceBarryGrid {
             knots: 41,
             spacing: GridNodeSpacing::ChebyshevLobatto,
-            ordering: FillOrdering::ReverseCuthillMckee,
+            ordering: FillOrdering::MinimumDegree,
             pivot_threshold: 0.1,
             polish_exact: true,
             threads,
@@ -1049,7 +1049,7 @@ fn resolve_logdet_method(
                     LogDetMethod::ExactEigen
                 } else {
                     LogDetMethod::SparseLu {
-                        ordering: FillOrdering::ReverseCuthillMckee,
+                        ordering: FillOrdering::MinimumDegree,
                         pivot_threshold: 0.1,
                     }
                 }
@@ -1057,7 +1057,7 @@ fn resolve_logdet_method(
                 LogDetMethod::PaceBarryGrid {
                     knots: 41,
                     spacing: GridNodeSpacing::ChebyshevLobatto,
-                    ordering: FillOrdering::ReverseCuthillMckee,
+                    ordering: FillOrdering::MinimumDegree,
                     pivot_threshold: 0.1,
                     polish_exact: true,
                     threads,
@@ -1847,6 +1847,21 @@ fn cmd_bench(args: &[String]) -> SpatialResult<()> {
             .unwrap_or(1)
     });
 
+    // Measure 1-thread baseline for scaling report (reuse already-warmed process & dataset).
+    let threads_1_ms = if threads_used > 1 {
+        let mut opts_1t = opts.clone();
+        opts_1t.threads = Some(1);
+        let (t1_timings, _) = execute_bench_pass(&ds, &opts_1t, perms)?;
+        t1_timings.total_ms
+    } else {
+        median_ms
+    };
+    let scaling_speedup = if median_ms > 0.0 {
+        threads_1_ms / median_ms
+    } else {
+        1.0
+    };
+
     let mut key_est_entries = vec![
         (
             "moran_i".to_string(),
@@ -1935,6 +1950,19 @@ fn cmd_bench(args: &[String]) -> SpatialResult<()> {
             JsonValue::Array(warm_totals.into_iter().map(JsonValue::Number).collect()),
         ),
         ("median_ms".to_string(), JsonValue::Number(median_ms)),
+        ("scale_ms_median".to_string(), JsonValue::Number(median_ms)),
+        (
+            "threads_scaling".to_string(),
+            JsonValue::Object(vec![
+                ("threads_1_ms".to_string(), JsonValue::Number(threads_1_ms)),
+                (
+                    "threads_n".to_string(),
+                    JsonValue::Number(threads_used as f64),
+                ),
+                ("threads_n_ms".to_string(), JsonValue::Number(median_ms)),
+                ("speedup_x".to_string(), JsonValue::Number(scaling_speedup)),
+            ]),
+        ),
         ("min_ms".to_string(), JsonValue::Number(min_ms)),
         ("max_ms".to_string(), JsonValue::Number(max_ms)),
         (
@@ -2048,7 +2076,7 @@ fn cmd_demo(args: &[String]) -> SpatialResult<()> {
     let eng = LogDetEngine::prepare(
         &w,
         LogDetMethod::SparseLu {
-            ordering: FillOrdering::ReverseCuthillMckee,
+            ordering: FillOrdering::MinimumDegree,
             pivot_threshold: 0.1,
         },
         1e-5,
