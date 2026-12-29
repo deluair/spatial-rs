@@ -1,0 +1,9 @@
+[package]
+name = "spatial-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core pure-Rust spatial econometrics library (CSR weights, Moran's I, Geary's C, LISA, Getis-Ord Gi*, SAR/SEM/SDM MLE, LeSage-Pace impacts)"
+
+[dependencies]

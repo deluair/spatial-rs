@@ -1,0 +1,14 @@
+[package]
+name = "spatial-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-dependency command-line interface for spatial-rs spatial econometrics"
+
+[[bin]]
+name = "spatial"
+path = "src/main.rs"
+
+[dependencies]
+spatial-core = { path = "../spatial-core" }

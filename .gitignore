@@ -1,0 +1,18 @@
+# Rust build artifacts
+/target
+Cargo.lock
+
+# Benchmark datasets and generated outputs
+benchmarks/data/*.csv
+benchmarks/data/*.parquet
+*.log
+
+# Prompt artifacts and Python caches
+.prompts/
+__pycache__/
+*.py[cod]
+
+# OS metadata
+.DS_Store
+*.swp
+*~
